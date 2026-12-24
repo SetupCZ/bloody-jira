@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+.env
+.env.*
+.envrc
+.direnv/
+/.blood/
+/bloody-jira
+
+# Local Baku previews and contact sheets
+/assets/*.cells.json
+/assets/*.png
+!/assets/ruby-column.png

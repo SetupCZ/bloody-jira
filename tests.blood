@@ -1,0 +1,161 @@
+namespace bloody_jira
+
+test "diff action requires a viewer and preserves the MR picker" {
+    provide { Host, std.sys.MemFs } {
+        let a=demo_app()
+        let idx=locate(a,focus(a))
+        a.issues[idx].mrs=[Link {key:"first",label:"1",title:"First"}, Link {key:"second",label:"2",title:"Second"}]
+        handle(mut a,"o")
+        handle(mut a,"d")
+        assert a.modal==""
+        assert a.jobs.len()==0
+        a.plugins.viewer=true
+        handle(mut a,"o")
+        handle(mut a,"d")
+        assert a.modal=="View diff"
+        assert a.choices.len()==2
+    }
+}
+
+test "creation follows the hierarchy and search returns to its origin" {
+    provide { Host, std.sys.MemFs } {
+        let a=demo_app()
+        for title in ["Test Epic","Test Story","Build","Docs"] {
+            handle(mut a,"c")
+            handle(mut a,title)
+            handle(mut a,"\x13")
+        }
+        assert a.issues.len()==20
+        assert a.issues[17].parent==a.issues[16].key
+        assert a.issues[18].parent==a.issues[17].key
+        assert a.issues[19].parent==a.issues[17].key
+        handle(mut a,"1")
+        let before=focus(a)
+        handle(mut a,"/")
+        handle(mut a,"docs")
+        assert render(a).contains("${style(BG,YELLOW,true)}Docs")
+        handle(mut a,"\x1b")
+        assert focus(a)==before
+    }
+}
+
+test "favorites count descendants through folds and blocked filter retains parents" {
+    let a=demo_app()
+    a.session.current.tab=3
+    a.stars=["SKY-113"]
+    let all=grid(a,a.session.current)
+    let idx=locate(a,"SKY-108")
+    a.issues[idx].flag=true
+    horizontal(mut a,true)
+    let folded=grid(a,a.session.current)
+    assert folded.len()==1
+    assert folded[0].counts[2]==1
+    a.blocked=true
+    let path=grid(a,a.session.current)
+    assert path.len()==3
+    assert path[2].idx==idx
+    assert all.len()>path.len()
+}
+
+test "session preserves the board and issue positions across JSON round trip" {
+    provide { Host, std.sys.MemFs } {
+        let a=demo_app()
+        handle(mut a,"j")
+        handle(mut a,"\r")
+        handle(mut a,"l")
+        let s=std.json.decode<Session>(std.json.encode(a.session))?
+        assert s.current.key=="SKY-102"
+        assert s.current.panel==2
+        assert s.back[0].row==1
+    }
+}
+
+test "standup holds the speaker at zero" {
+    provide { Host } {
+        let a=demo_app()
+        standup(mut a,"s")
+        assert a.deadline==0
+        standup(mut a,"p")
+        a.now=120100
+        idle(mut a)
+        assert a.seconds==0 && a.deadline==0 && a.speaker==0
+    }
+}
+
+test "Jira picker preserves server ranking across sections and excludes self" {
+    let a=App {edit_key:"T-1"}
+    picked_issues(mut a,std.json.Cursor.new(r#"{"sections":[{"issues":[{"key":"T-1"},{"key":"T-3","summaryText":"Third"}]},{"issues":[{"key":"T-3"},{"key":"T-2","summary":"Second"}]}]}"#))
+    assert a.choices.len()==2
+    assert a.choices[0].label=="T-3 · Third" && a.choices[1].label=="T-2 · Second"
+}
+
+test "Jira Cloud edits distinguish hard breaks from paragraph boundaries" {
+    let data=description(demo_app(),"Quote \" and \\ slash\nNext\n\nPříliš")
+    let c=std.json.Cursor.new(data)
+    assert adf_text(c,0,true)=="Quote \" and \\ slash\nNext\n\nPříliš"
+    assert adf(c,0)=="Quote \" and \\ slash\nNext\nPříliš"
+    assert elements(c,"content").len()==2
+    assert field(c.field("content")?.index(0)?.field("content")?.index(1)?,"type")=="hardBreak"
+}
+
+test "sprints arriving after the board regroup existing cards" {
+    provide { Host } {
+        let a=App { demo:true, issues:[Issue { key:"T-1",in_list:true,sprint_id:"77" },Issue { key:"T-2",rank:1,in_list:true }] }
+        load_sprints(mut a,std.json.Cursor.new(r#"{"values":[{"id":77,"name":"Next","state":"future"}]}"#))
+        let rows=grid(a,Page {tab:2})
+        assert rows[0].group=="Next"
+        assert rows[1].group=="Backlog"
+    }
+}
+
+test "MR discovery limits links to the configured GitLab and merges duplicates" {
+    let a=demo_app()
+    a.git="https://git.example"
+    let job=Job {op:"mrs",key:a.issues[0].key.clone()}
+    let links=r#"[{"object":{"url":"https://git.example/org/project/-/merge_requests/12"}},{"object":{"url":"https://git.example.invalid/org/project/-/merge_requests/13"}}]"#
+    mr_response(mut a,job,links)
+    mr_response(mut a,job,links)
+    assert a.issues[0].mrs.len()==1
+    assert a.issues[0].mrs[0].id=="org/project"
+    assert a.issues[0].mrs[0].label=="12"
+}
+
+test "batch move undo and redo restore both issue identities" {
+    provide { Host, std.sys.MemFs } {
+        let a=demo_app()
+        for key in [" ","j"," ","m","Done","\r"] { handle(mut a,key) }
+        assert a.issues[0].column==3 && a.issues[1].column==3
+        handle(mut a,"u")
+        assert a.issues[0].column==0 && a.issues[1].column==0
+        handle(mut a,"\x12")
+        assert a.issues[0].column==3 && a.issues[1].column==3
+    }
+}
+
+test "a PTY read can contain arrows, typing and a submit" {
+    let keys=keystrokes("\x1b[B\x1b[Cč\r")
+    assert keys.len()==4
+    assert keys[0]=="\x1b[B" && keys[1]=="\x1b[C" && keys[2]=="č" && keys[3]=="\r"
+    let caret:u64=3
+    assert changed("ačb","\x7f",mut caret)=="ab"
+    assert caret==1
+}
+
+test "render Jira headings, strong text and UTC property dates" {
+    let raw=std.json.Cursor.new(r#"{"type":"doc","content":[{"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Source"}]},{"type":"paragraph","content":[{"type":"text","text":"Review","marks":[{"type":"strong"}]}]}]}"#)
+    let issue=Issue {details:true,markdown:adf_text(raw,0,true)}
+    let rows=rich_lines(issue,60)
+    assert rows[1].text=="2⃞ Source"
+    assert rows[3].text=="Review" && rows[3].spans[0].attrs==";1"
+    assert timestamp("2026-12-01T00:15:00.000+0100")=="2026-11-30 23:15Z"
+}
+
+test "a restored property follows its name when remote links arrive" {
+    let a=demo_app()
+    a.session.current=Page {key:a.issues[0].key.clone(),panel:3,pos:2}
+    a.session.current=snapshot(a)
+    a.issues[0].mrs.push(Link {key:"https://git.example/group/project/-/merge_requests/1",title:"Review",label:"1"})
+    restore_cursor(mut a)
+    assert a.session.current.pos==3
+    assert property_editor(a.session.current.pos,1)=="Priority"
+}

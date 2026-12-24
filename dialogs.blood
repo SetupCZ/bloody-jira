@@ -1,0 +1,77 @@
+namespace bloody_jira
+
+priv fn overlay(a:App,mut f:str) {
+    let name=a.modal
+    let key=a.edit_key
+    let h=a.height-3
+    if name=="Open" {
+        let w=std.num.min(a.width-2,42)
+        panel(mut f,a.height-7,2,w,7,true,ALT)
+        put(mut f,a.height-6,4,clip("Open · $key",w-4),WHITE,ALT,true)
+        let opts:Vec<str>=["j  Jira issue","m  GitLab merge request"]
+        if has_viewer(a) { opts.push("d  Merge request diff") }
+        for j in 0..opts.len() {
+            put(mut f,a.height-5+j,4,opts[j],TEXT,ALT,false)
+            put(mut f,a.height-5+j,4,opts[j][0..1],if j==0 { BLUE } else { ORANGE },ALT,false)
+        }
+        put(mut f,a.height-5+opts.len(),4,"Esc cancel",DIM,ALT,false)
+        return
+    }
+    if name=="Help" {
+        let w=std.num.min(a.width-2,96)
+        let lines=wrap(app_help(a),std.num.min(a.width-4,92)-4)
+        let top=std.num.min(a.pick,sub(lines.len(),h-3))
+        let end=std.num.min(lines.len(),top+h-3)
+        panel(mut f,2,2,w,h,true,PANEL)
+        for n in top..end { put(mut f,3+n-top,4,lines[n],BLUE,PANEL,false) }
+        if lines.len()>h-3 { put(mut f,3+end-top,4,"Ctrl-D/U scroll · ${top+1}–$end/${lines.len()}",DIM,PANEL,false) };return
+    }
+    if name=="Create" || name=="Identifying user" || name=="Creating…" {
+        let w=std.num.min(a.width,96)
+        let fields=["Summary","Description","Project","Parent"]
+        let count:u64=if a.form[4]=="Epic" { 3 } else { 4 }
+        panel(mut f,2,1,w,count+(if a.form_error=="" { 5u64 } else { 6u64 }),true,PANEL)
+        put(mut f,3,3,"Create ${a.form[4]}",tone(a.form[4]),PANEL,true)
+        for n in 0..count {
+            put(mut f,4+n,3,fit(fields[n],13),if n==a.field { BLUE } else { TEXT },PANEL,false)
+            put(mut f,4+n,16,fit(a.form[n],w-17),if n==a.field { WHITE } else { TEXT },if n==a.field { SEL } else { PANEL },false)
+        }
+        put(mut f,4+count,3,"Assignee     ${if a.assign { "Me" } else { "Project default" }}",TEXT,PANEL,false)
+        put(mut f,5+count,3,clip("Tab field · Ctrl-T type · Ctrl-A assign to me · Ctrl-S create · Esc cancel",w-4),DIM,PANEL,false)
+        put(mut f,6+count,3,clip(a.form_error,w-4),RED,PANEL,false);return
+    }
+    let search=name=="Search" || name=="Parent" || name=="Link issue"
+    let input=name=="Labels" || name=="Points"
+    let w=std.num.min(a.width-2,if search { 100 } else { 90 })
+    let selected:Vec<str> = if a.selected.len()>0 { a.selected.clone() } else { [key.clone()] }
+    let title=match name {
+        "Move"=>"Move ${selected.len()} selected → ${if a.session.current.tab==1 { "column" } else { "sprint or backlog" }}",
+        "Filter"=>"Filter by assignee", "Search"=>"Search issues", "Parent"=>"Set parent — $key",
+        "Link issue"=>"Add relation (${a.link_type}) — $key", "Link type"=>if a.replace_link=="" { "Add relation — $key" } else { "Edit relation — $key → ${a.replace_target}" },
+        "Labels"=>"Labels — $key", "Points"=>"Story points — $key", "Open MR"=>"Open MR in browser", "View diff"=>"View merge request diff",
+        _=>"Change ${lower(name)} — $key",
+    }
+    let subtitle=match name {
+        "Move"=>std.text.join(selected,", "), "Assignee"=>"Assignable users", "Reporter"=>"Select reporter", "Priority"=>"Jira priorities", "Status"=>"Available Jira transitions", "Link type"=>if a.replace_link=="" { "Choose link type and direction" } else { "Choose new link type and direction" }, "Points"=>"Number, or empty to clear", "Labels"=>"Comma-separated labels", _=>"",
+    }
+    let options=matching(a)
+    let chrome:u64=if subtitle=="" { 5 } else { 6 }
+    let height=if search { std.num.clamp(h,12,30) } else if input { std.num.min(options.len()+8,h) } else { std.num.clamp(a.choices.len()+chrome,9,h) }
+    panel(mut f,2,2,w,height,true,PANEL)
+    put(mut f,3,4,clip(title,w-4),BLUE,PANEL,true)
+    let y:u64=4
+    if subtitle!="" { put(mut f,y,4,clip(subtitle,w-4),DIM,PANEL,false);y+=1 }
+    let placeholder=match name { "Search"=>"Search Jira issues by key or summary…","Parent"=>"Search issue key or summary…","Link issue"=>"Search target issue key or summary…","Points"=>"e.g. 5","Labels"=>"label1, label2",_=>"Type to filter…" }
+    put(mut f,y,4,fit(if a.input=="" { placeholder } else { a.input },w-4),if a.input=="" { DIM } else { WHITE },ALT,false);y+=1
+    let capacity=height-chrome
+    let pick=bound(a.pick,options.len())
+    let start=std.num.min(sub(pick,capacity/2),sub(options.len(),capacity))
+    for n in start..std.num.min(options.len(),start+capacity) {
+        let active=n==pick
+        let text=if active && !(name=="Parent" && options[n].value=="") { "▸ ${options[n].label}" } else { options[n].label.clone() }
+        put(mut f,y,4,if input { clip(text,w-4) } else { fit(text,w-4) },if active { WHITE } else { TEXT },if active { SEL } else { PANEL },active && !input);y+=1
+    }
+    if options.len()==0 && !input { put(mut f,y,4,if search { "No matching issues" } else { "No matching options" },DIM,PANEL,false);y+=1 }
+    let hint=if search { "${options.len()} result${if options.len()==1 { "" } else { "s" }} · ↑/↓ choose · Enter select · Esc cancel" } else { hints(a) }
+    put(mut f,y,4,clip(hint,w-4),DIM,PANEL,false)
+}

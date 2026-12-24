@@ -1,0 +1,367 @@
+namespace bloody_jira
+
+priv fn touch_demo(mut issue:Issue) needs { Host } {
+    issue.updated=timestamp(std.time.format_rfc3339(std.time.Timestamp {ns:Host.wall_ns()}))
+}
+
+priv fn edit_value(mut a: App, name: str, value: str, id: str) needs { Host } {
+    let key=a.edit_key.clone()
+    let idx=locate(a,key)
+    if idx==a.issues.len() { return }
+    let payload=""
+    let shown=value.clone()
+    let attr=lower(name)
+    match name {
+        "Summary" => {
+            if value.trim()=="" { a.message="Enter a summary";return }
+            payload="\"summary\":${quote(value)}"
+            if a.demo { a.issues[idx].title=value.clone() }
+        },
+        "Description" => {
+            payload="\"description\":${description(a,value)}"
+            if a.demo { a.issues[idx].body=value.clone() }
+        },
+        "Labels" => {
+            let labels:Vec<str> =[]
+            for v in value.split(",") { if v.trim()!="" && !labels.contains(v.trim()) { labels.push(v.trim()) } }
+            shown=std.text.join(labels,", ")
+            payload="\"labels\":${std.json.encode(labels)}"
+            if a.demo { a.issues[idx].labels=std.text.join(labels,", ") }
+        },
+        "Points" => {
+            shown=value.trim().replace(",",".")
+            if shown!="" {
+                let n=std.num.parse_f64(shown) ?? -1.0
+                if !(n>=0.0 && n<=1.7976931348623157e308) { a.modal="Points";a.message="Invalid story points value: $value";return }
+                shown="$n"
+                if shown.ends_with(".0") { shown=shown.replace(".0","") }
+            }
+            let points=if shown=="" { "null" } else { shown.clone() }
+            payload="${quote(a.points)}:$points"
+            if a.demo { a.issues[idx].points=shown.clone() }
+        },
+        "Assignee" | "Reporter" => {
+            if id=="" { shown="" }
+            payload="\"$attr\":${user_json(a,id)}"
+            if a.demo { if name=="Assignee" { a.issues[idx].user=id.clone() } else { a.issues[idx].reporter=value.clone() } }
+        },
+        "Parent" => {
+            shown=id.clone()
+            if id!="" && (!valid_key(id) || id==key) { return }
+            payload=if id=="" { "\"parent\":null" } else { "\"parent\":{\"key\":${quote(id)}}" }
+            if a.demo { a.issues[idx].parent=id.clone() }
+        },
+        "Priority" => {
+            payload="\"priority\":{\"id\":${quote(id)}}"
+            if a.demo { a.issues[idx].priority=value.clone() }
+        },
+        "Status" => {
+            shown=value.split(" · ")[0].clone()
+            if a.demo { a.issues[idx].column=std.num.parse_u64(id) ?? 0; a.issues[idx].status=value.split(" · ")[0].clone() }
+            else {
+                let path="${api_path(a,key)}/transitions"
+                request(mut a,Job { op:"saved",key:key.clone(),success:"Transitioned $key → $shown" },path,"POST","{\"transition\":{\"id\":${quote(id)}}}")
+            }
+        },
+        _ => { return },
+    }
+    let label=if name=="Points" { "Story points" } else { name.clone() }
+    let success=if name=="Status" { "Transitioned $key → $shown" }
+            else if name=="Summary" || name=="Description" { "$name saved · $key" }
+            else if shown=="" { "$label cleared · $key" } else { "$label updated · $key → $shown" }
+    if a.demo {
+        touch_demo(mut a.issues[idx])
+        a.message=success;a.message_until=a.now+4500
+    } else if payload!="" { submit_fields(mut a,key,payload,success) }
+}
+priv fn edit(mut a: App, name: str) needs { Host, std.sys.Fs } {
+    let idx=locate(a,a.session.current.key)
+    if idx==a.issues.len() || !a.issues[idx].details { return }
+    let i=a.issues[idx].clone()
+    a.edit_key=i.key.clone()
+    if name=="Summary" || name=="Description" {
+        let file="${a.path}.${a.now}.md"
+        let initial=if name=="Summary" { i.title.clone() } else { i.body.clone() }
+        if Host.save(file,initial)!=1 { a.message="Could not prepare editor";return }
+        if Host.action(2,file)==1 {
+            let text=(std.sys.Fs.read_text(file) ?? initial.clone()).trim()
+            if text!=initial.trim() { edit_value(mut a,name,text,"") }
+        }
+        Host.remove(file)
+    } else if name=="Points" || name=="Labels" {
+        modal(mut a,name)
+        a.input=if name=="Points" { i.points.clone() } else { i.labels.clone() }
+        a.caret=a.input.len()
+    } else { picker(mut a,name) }
+}
+priv fn choose(mut a: App, option: Choice) needs { Host } {
+    let name=a.modal.clone()
+    let key=a.edit_key.clone()
+    a.modal=""
+    match name {
+        "Search" => open_issue(mut a,option.value),
+        "Filter" => { a.speakers=[];a.deadline=0;filter_board(mut a,option.value) },
+        "Move" => move_selected(mut a,"move",option.value),
+        "Link type" => {
+            a.link_label=option.label.split(" (")[0].clone();a.link_type=option.value.clone();a.direction=option.extra.clone()
+            if a.replace_link!="" {
+                let target=Choice {label:a.replace_target.clone(),value:a.replace_target.clone()}
+                a.modal="Link issue";choose(mut a,target)
+            } else { picker(mut a,"Link issue") }
+        },
+        "Link issue" => {
+            let success="${if a.replace_link=="" { "Added" } else { "Updated" }} relation · $key → ${option.value} (${a.link_type})"
+            let idx=locate(a,key)
+            if a.demo && idx<a.issues.len() {
+                let target_idx=locate(a,option.value)
+                if target_idx>=a.issues.len() { return }
+                let title=a.issues[target_idx].title.clone()
+                let new_link=Link {key:option.value.clone(),title,label:a.link_label.clone(),id:"demo-${a.now}"}
+                if a.replace_link!="" {
+                    for j in 0..a.issues[idx].links.len() { if a.issues[idx].links[j].id==a.replace_link { let _=a.issues[idx].links.try_remove(j);break } }
+                }
+                a.issues[idx].links.push(new_link)
+                touch_demo(mut a.issues[idx])
+                a.message=success;a.replace_link="";return
+            }
+            let target=option.value.clone()
+            let from=if a.direction=="outward" { key.clone() } else { target.clone() }
+            let to=if a.direction=="outward" { target.clone() } else { key.clone() }
+            let path="${a.api}/issueLink"
+            let body="{\"type\":{\"name\":${quote(a.link_type)}},\"inwardIssue\":{\"key\":${quote(from)}},\"outwardIssue\":{\"key\":${quote(to)}}}"
+            request(mut a,Job { op:if a.replace_link=="" { "saved" } else { "replace" },key:key.clone(),param:a.replace_link.clone(),success },path,"POST",body)
+            a.replace_link=""
+        },
+        "Open MR" => { let _=Host.action(0,option.value) },
+        "View diff" => { let _=plugin_event(mut a,"diff",option.value) },
+        _ => edit_value(mut a,name,option.label,option.value),
+    }
+}
+priv fn keystrokes(data:str) -> Vec<str> {
+    let keys:Vec<str> = []
+    let seq=""
+    for c in data.chars() {
+        if seq=="\x1b" && c!='[' && c!='O' { keys.push(seq);seq="" }
+        if c==27 || seq!="" {
+            std.text.push_char(mut seq,c)
+            if seq.len()>2 && c>=64 && c<=126 { keys.push(seq);seq="" }
+        } else { keys.push(std.text.from_scalar(c)) }
+    }
+    if seq!="" { keys.push(seq) }
+    keys
+}
+priv fn changed(s: str, key: str,mut caret:u64) -> str {
+    let at=s.floor_char_boundary(std.num.min(caret,s.len()))
+    let prev=s.floor_char_boundary(sub(at,1))
+    let next=std.num.min(at+1,s.len())
+    while next<s.len() && s.floor_char_boundary(next)!=next { next+=1 }
+    if key=="\x1b[D" || key=="\x02" { caret=prev }
+    else if key=="\x1b[C" || key=="\x06" { caret=next }
+    else if key=="\x1b[H" || key=="\x01" { caret=0 }
+    else if key=="\x1b[F" || key=="\x05" { caret=s.len() }
+    else if key=="\x1b[3~" { return "${s[0..at]}${s[next..s.len()]}" }
+    else if key=="\x7f" || key=="\x08" { caret=prev;return "${s[0..prev]}${s[at..s.len()]}" }
+    else if key=="\x15" { caret=0;return s[at..s.len()].clone() }
+    else if key.len()>0 && key.byte(0)>=32 { caret=at+key.len();return "${s[0..at]}$key${s[at..s.len()]}" }
+    s.clone()
+}
+priv fn dialog(mut a: App, key: str) needs { Host } {
+    let name=a.modal.clone()
+    if key=="\x1b" {
+        if name=="find" { a.session.current=a.origin.clone();a.query="" }
+        a.modal="";return
+    }
+    if name=="Help" {
+        if key=="q" || key=="?" || key=="\r" { a.modal="" }
+        if key=="\x04" || key=="\x15" {
+            let count=wrap(app_help(a),std.num.min(a.width-4,92)-4).len()
+            a.pick=shift(a.pick,sub(count,a.height-6)+1,key=="\x15",(a.height-6)/2)
+        }
+        return
+    }
+    if name=="Creating…" || name=="Identifying user" { return }
+    if name=="Create" {
+        if key=="\x13" { create_issue(mut a) }
+        else if key=="\x01" { a.assign=!a.assign }
+        else if key=="\x14" { a.form[4]=match a.form[4] { "Epic" => "Story", "Story" => "Sub-task", _ => "Epic" }; if a.form[4]=="Epic" && a.field==3 { a.field=0 } }
+        else if key=="\t" || key=="\r" || key=="\x1b[Z" {
+            let count:u64=if a.form[4]=="Epic" { 3 } else { 4 }
+            a.field=(a.field+(if key=="\x1b[Z" { count-1 } else { 1 } ))%count
+            a.caret=a.form[a.field].len()
+        }
+        else { let text=changed(a.form[a.field],key,mut a.caret); a.form[a.field]=text }
+        return
+    }
+    if name=="Open" {
+        a.modal=""
+        if key=="j" { if a.demo { a.message="No Jira URL configured (demo mode)" } else { let _=Host.action(0,"${a.url}/browse/${a.edit_key}") };return }
+        if key!="m" && (key!="d" || !has_viewer(a)) { return }
+        let idx=locate(a,a.edit_key)
+        if idx>=a.issues.len() || a.issues[idx].mrs.len()==0 { a.message="No linked MR for ${a.edit_key}";return }
+        a.modal=if key=="m" { "Open MR" } else { "View diff" }
+        a.choices=[]
+        let page=a.session.current
+        let selected=page.key==a.edit_key && page.panel==3 && page.pos>0 && page.pos<=a.issues[idx].mrs.len()
+        for n in 0..a.issues[idx].mrs.len() {
+            if selected && n+1!=page.pos { continue }
+            let mr=a.issues[idx].mrs[n]
+            a.choices.push(Choice {label:"${mr.label} ${mr.title}",value:mr.key.clone()})
+        }
+        if a.choices.len()==1 { let option=a.choices[0].clone();choose(mut a,option) }
+        return
+    }
+    if name=="Labels" && key=="\t" {
+        let items=matching(a)
+        if items.len()>0 {
+            let parts=a.input.split(",")
+            let prefix=std.text.join(parts.slice(0,parts.len()-1),",")
+            let label=items[bound(a.pick,items.len())].label.clone()
+            a.input=if prefix=="" { label.clone() } else { "$prefix, $label" }
+            a.caret=a.input.len()
+            a.edited=false
+        }
+        return
+    }
+    if key=="\r" || key=="\n" {
+        if name=="find" { a.modal=""; return }
+        if name=="Labels" || name=="Points" { let text=a.input.clone();a.modal="";edit_value(mut a,name,text,"");return }
+        let items=matching(a)
+        if items.len()>0 { choose(mut a,items[bound(a.pick,items.len())]) }
+        return
+    }
+    if key=="\x1b[A" || key=="\x1b[B" || key=="\x1b[5~" || key=="\x1b[6~" || key=="\x04" || key=="\x15" && a.choices.len()>0 {
+        let size=matching(a).len()
+        let up=key=="\x1b[A" || key=="\x15" || key=="\x1b[5~"
+        let cap=if name=="Search" || name=="Parent" || name=="Link issue" { std.num.clamp(a.height-3,12,30)-5 } else { std.num.clamp(a.choices.len(),3,a.height-9) }
+        let step=if key.len()==1 { cap/2 } else if key.len()==4 { 8 } else { 1 }
+        if name=="Labels" && size>0 { a.pick=if up { (a.pick+size-1)%size } else { (a.pick+1)%size } }
+        else { a.pick=shift(a.pick,size,up,step) }
+        return
+    }
+    let updated=changed(a.input,key,mut a.caret)
+    if updated==a.input { return }
+    a.input=updated
+    a.edited=true
+    a.pick=0
+    if name=="find" { a.query=a.input.clone();a.session.current=a.origin.clone();find_text(mut a,false,false) }
+}
+priv fn toggle_star(mut a: App) needs { Host, std.sys.Fs } {
+    let key=focus(a)
+    if key=="" { return }
+    let old=std.sys.Fs.read_text(a.stars_path) ?? "[]"
+    let .Ok(items)=try std.json.decode<Vec<str>>(old) else { a.message="Invalid favorites file";return }
+    let keys=items
+    toggle(mut keys,key)
+    if Host.save(a.stars_path,std.json.encode(keys))!=1 { a.message="Cannot save favorites";return }
+    a.stars=keys
+    a.message=if a.stars.contains(key) { "★ Favorited · $key" } else { "Removed from favorites · $key" }
+    a.message_until=a.now+4500
+    if a.session.current.tab==3 { fetch_view(mut a) }
+}
+priv fn handle(mut a: App, key: str) needs { Host, std.sys.Fs } {
+    if a.modal!="" { dialog(mut a,key);return }
+    let p=a.session.current.clone()
+    let current=focus(a)
+    let idx=locate(a,current)
+    let detail_mode=p.key!=""
+    match key {
+        "1" => switch_tab(mut a,1), "2" => switch_tab(mut a,2), "3" => switch_tab(mut a,3),
+        "[" | "\x7f" => { if a.session.back.len()==0 { a.message="No previous history" } else { history(mut a,true) } },
+        "]" => { if a.session.ahead.len()==0 { a.message="No forward history" } else { history(mut a,false) } },
+        "\x1b" => {
+            if a.query!="" { a.query="" }
+            else if a.selected.len()>0 { a.selected=[] }
+            else if !detail_mode && a.blocked { a.blocked=false }
+            else if !detail_mode && p.filter!="" { filter_board(mut a,"");a.speakers=[];a.deadline=0 }
+            else { history(mut a,true) }
+        },
+        "\t" => { if detail_mode { focus_panel(mut a,(p.panel+1)%4) } else { switch_tab(mut a,if p.tab==1 { 2 } else { 1 }) } },
+        "h" | "\x1b[D" => horizontal(mut a,true), "l" | "\x1b[C" => horizontal(mut a,false),
+        "j" | "\x1b[B" => vertical(mut a,false,1), "k" | "\x1b[A" => vertical(mut a,true,1),
+        "g" | "G" if !detail_mode || p.panel==1 || p.panel==3 => vertical(mut a,key=="g",1000000),
+        "\x04" | "\x15" => {
+            let delta=if detail_mode && idx<a.issues.len() { detail_delta(a,p,a.issues[idx],key=="\x15") } else { page_delta(a,key=="\x15") }
+            vertical(mut a,key=="\x15",std.num.max(1,delta))
+        },
+        "f" => toggle_star(mut a),
+        "b" if !detail_mode && p.tab==3 => { a.blocked=!a.blocked;a.session.current.row=0 },
+        "r" if !detail_mode => refresh(mut a),
+        "\x1b[15~" => refresh(mut a),
+        "\x1b[5~" | "\x1b[6~" if detail_mode && p.panel==1 => vertical(mut a,key=="\x1b[5~",10),
+        "\x12" if detail_mode => refresh(mut a),
+        "/" => { modal(mut a,"find");a.origin=p.clone();a.query="" },
+        "n" | "N" if a.query!="" => find_text(mut a,key=="N",true),
+        "\x0b" | "\x1b[107;9u" => picker(mut a,"Search"),
+        " " if !detail_mode && p.tab!=3 && current!="" => toggle(mut a.selected,current),
+        "m" if !detail_mode && p.tab!=3 => {
+            if a.selected.len()==0 { a.message="Select cards with Space before moving";a.message_until=a.now+4500 }
+            else { picker(mut a,"Move") }
+        },
+        "u" | "\x12" if !detail_mode => move_selected(mut a,if key=="u" { "undo" } else { "redo" },""),
+        "a" if !detail_mode && p.tab==1 && a.speakers.len()==0 => picker(mut a,"Filter"),
+        "s" | "p" | "\x0e" | "\x10" if !detail_mode && p.tab==1 => standup(mut a,key),
+        "c" => {
+            modal(mut a,"Create")
+            let kind=if !detail_mode || idx>=a.issues.len() { "Epic" } else if a.issues[idx].kind=="Epic" { "Story" } else { "Sub-task" }
+            let parent=if kind=="Epic" { "" } else if lower(a.issues[idx].kind).contains("sub-task") { a.issues[idx].parent.clone() } else { current.clone() }
+            a.form=["","",current.split("-")[0].clone(),parent,kind];a.field=0;a.assign=false
+        },
+        "n" if detail_mode && p.panel==2 => { a.replace_link="";picker(mut a,"Link type") },
+        "x" | "\x1b[3~" if detail_mode && p.panel==2 && idx<a.issues.len() => {
+            let links=relations(a,a.issues[idx])
+            if p.pos>=links.len() { return }
+            let link=links[p.pos]
+            if link.id=="" { a.message=if link.label=="parent" { "Parent can be changed with p" } else { "Child/subtask relations cannot be removed here" };return }
+            if a.demo {
+                for j in 0..a.issues[idx].links.len() {
+                    if a.issues[idx].links[j].id==link.id { let _=a.issues[idx].links.try_remove(j);break }
+                }
+                a.message="Removed relation · ${link.key}"
+                touch_demo(mut a.issues[idx])
+                a.session.current.pos=bound(p.pos,links.len()-1)
+            } else {
+                let path="${a.api}/issueLink/${escape(link.id)}"
+                request(mut a,Job { op:"saved",key:current.clone(),success:"Removed relation · ${link.key}" },path,"DELETE","")
+            }
+        },
+        "e" | "\r" | "\n" => {
+            if !detail_mode { if key!="e" { open_issue(mut a,current) };return }
+            if idx>=a.issues.len() { return }
+            if p.panel==2 {
+                let links=relations(a,a.issues[idx])
+                if p.pos<links.len() {
+                    if key=="e" && links[p.pos].id!="" { a.replace_link=links[p.pos].id.clone();a.replace_target=links[p.pos].key.clone();picker(mut a,"Link type") }
+                    else if key=="e" && links[p.pos].label=="parent" { picker(mut a,"Parent") }
+                    else if key=="e" { a.message="Child/subtask relations cannot be edited here" }
+                    else { open_issue(mut a,links[p.pos].key) }
+                }
+            } else if p.panel==0 && key!="e" && p.pos==0 { let parent=crumb(a,a.issues[idx],p);open_issue(mut a,parent) }
+            else if p.panel==1 && key=="e" { edit(mut a,"Description") }
+            else if p.panel==0 && key=="e" && p.pos<6 { edit(mut a,["Parent","Summary","Status","Assignee","Reporter","Labels"][p.pos]) }
+            else if p.panel==3 && p.pos>0 && p.pos<=a.issues[idx].mrs.len() { let _=Host.action(0,a.issues[idx].mrs[p.pos-1].key) }
+            else if p.panel==3 {
+                let field=property_editor(p.pos,a.issues[idx].mrs.len())
+                if field!="" { edit(mut a,field) }
+                else { let props=properties(a.issues[idx]);if p.pos<props.len() { a.message="${props[p.pos].split(":")[0]} is read-only" } }
+            }
+        },
+        "a" | "s" | "r" | "p" | "u" if detail_mode && p.panel==0 => edit(mut a,match key { "a"=>"Assignee", "s"=>"Status", "r"=>"Reporter", "u"=>"Summary", _=>"Parent" }),
+        "m" if detail_mode && p.panel==3 => { if idx<a.issues.len() && a.issues[idx].mrs.len()>0 { a.session.current.pos=1 } },
+        "o" | "y" if current!="" => {
+            let target=current.clone()
+            if detail_mode && idx<a.issues.len() {
+                let i=a.issues[idx]
+                if p.panel==2 { let links=relations(a,i); if p.pos<links.len() { target=links[p.pos].key.clone() } }
+                if p.panel==0 && p.pos==0 && i.parent!="" { target=crumb(a,i,p) }
+                if key=="y" && p.panel==3 && p.pos>0 && p.pos<=i.mrs.len() { let _=Host.action(1,i.mrs[p.pos-1].key);return }
+                if p.panel==3 && property_editor(p.pos,i.mrs.len())=="Parent" && i.parent!="" { target=i.parent.clone() }
+            }
+            if key=="y" { if a.demo { a.message="No Jira URL configured (demo mode)" } else if Host.action(1,"${a.url}/browse/$target")==1 { a.message="Copied link · $target" } }
+            else { modal(mut a,"Open");a.edit_key=target }
+        },
+        "?" => {
+            modal(mut a,"Help")
+        },
+        _ => {},
+    }
+}

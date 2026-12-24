@@ -1,0 +1,166 @@
+{
+  "./dist/lazyjira": [
+    {
+      "liveBoard": 1361.3960420000003,
+      "enterToDescription": 156.4667499999996,
+      "backToBoard": 24.207292000000052,
+      "peakMiB": 110.96875,
+      "liveIssue": 330.58441700000003,
+      "issuePeakMiB": 90.09375
+    },
+    {
+      "liveBoard": 1229.6795000000002,
+      "enterToDescription": 153.06179100000008,
+      "backToBoard": 9.74737500000083,
+      "peakMiB": 109.859375,
+      "liveIssue": 333.7671249999985,
+      "issuePeakMiB": 89.390625
+    },
+    {
+      "liveBoard": 1199.050292,
+      "enterToDescription": 162.33479200000147,
+      "backToBoard": 15.060417000000598,
+      "peakMiB": 110.96875,
+      "liveIssue": 301.76216699999895,
+      "issuePeakMiB": 90.28125
+    },
+    {
+      "liveBoard": 1239.7171249999992,
+      "enterToDescription": 162.6195829999997,
+      "backToBoard": 28.153207999999722,
+      "peakMiB": 110.859375,
+      "liveIssue": 314.0635000000002,
+      "issuePeakMiB": 90.328125
+    },
+    {
+      "liveBoard": 1182.0242499999986,
+      "enterToDescription": 155.26787500000137,
+      "backToBoard": 16.115875000003143,
+      "peakMiB": 104.96875,
+      "liveIssue": 313.99754100000064,
+      "issuePeakMiB": 89.125
+    },
+    {
+      "liveBoard": 1236.267958999997,
+      "enterToDescription": 235.27820800000336,
+      "backToBoard": 17.032500000001164,
+      "peakMiB": 109.8125,
+      "liveIssue": 336.67633399999977,
+      "issuePeakMiB": 90.375
+    },
+    {
+      "liveBoard": 1213.5629999999983,
+      "enterToDescription": 159.1274169999997,
+      "backToBoard": 21.463583000000654,
+      "peakMiB": 110.015625,
+      "liveIssue": 355.32612500000323,
+      "issuePeakMiB": 89.453125
+    },
+    {
+      "liveBoard": 1329.3457080000007,
+      "enterToDescription": 159.98650000000634,
+      "backToBoard": 13.258084000000963,
+      "peakMiB": 108.546875,
+      "liveIssue": 326.6347500000047,
+      "issuePeakMiB": 89.890625
+    },
+    {
+      "liveBoard": 1164.6555000000008,
+      "enterToDescription": 118.98849999999948,
+      "backToBoard": 11.866874999999709,
+      "peakMiB": 111.515625,
+      "liveIssue": 338.2485420000012,
+      "issuePeakMiB": 88.546875
+    },
+    {
+      "liveBoard": 1295.5702919999967,
+      "enterToDescription": 154.77133299999696,
+      "backToBoard": 25.018208000001323,
+      "peakMiB": 110.28125,
+      "liveIssue": 307.7765839999993,
+      "issuePeakMiB": 89.09375
+    }
+  ],
+  "./dist/lazyjira-blood": [
+    {
+      "liveBoard": 1196.5138340000003,
+      "enterToDescription": 0.8395830000008573,
+      "backToBoard": 1.3095419999990554,
+      "peakMiB": 11.609375,
+      "liveIssue": 307.48062500000015,
+      "issuePeakMiB": 9.265625
+    },
+    {
+      "liveBoard": 1088.202292,
+      "enterToDescription": 0.6039169999985461,
+      "backToBoard": 1.0102500000011787,
+      "peakMiB": 11.390625,
+      "liveIssue": 248.44587500000125,
+      "issuePeakMiB": 9.203125
+    },
+    {
+      "liveBoard": 1073.8783330000006,
+      "enterToDescription": 0.6886250000025029,
+      "backToBoard": 1.1152920000022277,
+      "peakMiB": 11.390625,
+      "liveIssue": 217.22170800000094,
+      "issuePeakMiB": 9.34375
+    },
+    {
+      "liveBoard": 1110.5414170000004,
+      "enterToDescription": 0.7615409999998519,
+      "backToBoard": 1.1632920000010927,
+      "peakMiB": 12.265625,
+      "liveIssue": 237.47679100000096,
+      "issuePeakMiB": 9.234375
+    },
+    {
+      "liveBoard": 1145.7650839999988,
+      "enterToDescription": 0.8921669999981532,
+      "backToBoard": 1.057250000001659,
+      "peakMiB": 11.34375,
+      "liveIssue": 257.7777920000008,
+      "issuePeakMiB": 9.296875
+    },
+    {
+      "liveBoard": 1106.8658340000002,
+      "enterToDescription": 0.8719579999997222,
+      "backToBoard": 1.3567079999993439,
+      "peakMiB": 11.390625,
+      "liveIssue": 228.61716700000034,
+      "issuePeakMiB": 9.1875
+    },
+    {
+      "liveBoard": 1056.2399589999986,
+      "enterToDescription": 0.8404580000060378,
+      "backToBoard": 1.290540999994846,
+      "peakMiB": 11.21875,
+      "liveIssue": 231.15995799999655,
+      "issuePeakMiB": 9.390625
+    },
+    {
+      "liveBoard": 1168.5794999999998,
+      "enterToDescription": 0.9776249999995343,
+      "backToBoard": 7.359582999997656,
+      "peakMiB": 11.34375,
+      "liveIssue": 245.86962499999936,
+      "issuePeakMiB": 9.234375
+    },
+    {
+      "liveBoard": 1158.3039169999975,
+      "enterToDescription": 0.5611669999998412,
+      "backToBoard": 1.0831669999970472,
+      "peakMiB": 11.375,
+      "liveIssue": 223.2815000000046,
+      "issuePeakMiB": 9.21875
+    },
+    {
+      "liveBoard": 1030.278124999997,
+      "enterToDescription": 0.6552500000034343,
+      "backToBoard": 0.9614579999979469,
+      "peakMiB": 11.328125,
+      "liveIssue": 201.86783400000422,
+      "issuePeakMiB": 9.21875
+    }
+  ]
+}

@@ -1,0 +1,282 @@
+namespace bloody_jira
+
+priv fn relation_id(l:Link) -> str { if l.id!="" { l.id.clone() } else { "${l.label}:${l.key}" } }
+priv fn snapshot(a:App) -> Page {
+    let p=a.session.current.clone()
+    if p.key=="" {
+        let k=focus(a)
+        if k!="" { p.anchor=k }
+        return p
+    }
+    let idx=locate(a,p.key)
+    if idx>=a.issues.len() { return p }
+    let item=a.issues[idx]
+    let links=relations(a,item)
+    let n=position(p,2)
+    if n<links.len() { p.relation_id=relation_id(links[n]) }
+    p.ancestor_key=crumb(a,item,p)
+    let prop=position(p,3)
+    let rows=properties(item)
+    if prop>0 && prop<=item.mrs.len() { p.property_id=item.mrs[prop-1].key.clone() }
+    else if prop<rows.len() { p.property_id=rows[prop].split(":")[0].clone() }
+    p
+}
+priv fn visit(mut a: App, move page: Page) needs { Host } {
+    let old=snapshot(a)
+    if old.key=="" { a.session.grids[old.tab-1]=old.clone() }
+    a.session.back.push(old)
+    a.session.ahead=[]
+    a.session.current=page
+    a.selected=[]
+    a.query=""
+    fetch_view(mut a)
+}
+priv fn history(mut a: App, back: bool) needs { Host } {
+    let at=snapshot(a)
+    if back {
+        let .Ok(page)=try a.session.back.pop() else { return }
+        a.session.ahead.push(at)
+        a.session.current=page
+    } else {
+        let .Ok(page)=try a.session.ahead.pop() else { return }
+        a.session.back.push(at)
+        a.session.current=page
+    }
+    a.query=""
+    a.selected=[]
+    fetch_view(mut a)
+}
+priv fn open_issue(mut a: App, key: str) needs { Host } {
+    if !valid_key(key) || key==a.session.current.key { return }
+    let page=Page { key:key.clone(),tab:a.session.current.tab }
+    visit(mut a,page)
+}
+priv fn switch_tab(mut a: App, tab: u64) needs { Host } {
+    if a.session.current.key=="" && a.session.current.tab==tab { return }
+    if tab!=1 && a.speakers.len()>0 { standup(mut a,"s") }
+    let page=a.session.grids[tab-1].clone()
+    visit(mut a,page)
+}
+priv fn restore_cursor(mut a: App) {
+    let p=a.session.current.clone()
+    if p.key!="" {
+        let idx=locate(a,p.key)
+        if idx==a.issues.len() { return }
+        let item=a.issues[idx]
+        if p.ancestor_key!="" {
+            let keys=ancestors(a,item)
+            for n in 0..keys.len() { if keys[n]==p.ancestor_key { a.session.current.ancestor=n } }
+        }
+        if p.relation_id!="" {
+            let links=relations(a,item)
+            for n in 0..links.len() {
+                if relation_id(links[n])==p.relation_id {
+                    a.session.current.positions[2]=n
+                    if p.panel==2 { a.session.current.pos=n }
+                }
+            }
+        }
+        if p.property_id!="" {
+            let rows=properties(item)
+            for n in 0..rows.len() {
+                if rows[n].starts_with("${p.property_id}:") || n>0 && n<=item.mrs.len() && item.mrs[n-1].key==p.property_id {
+                    a.session.current.positions[3]=n
+                    if p.panel==3 { a.session.current.pos=n }
+                }
+            }
+        }
+        return
+    }
+    let rows=grid(a,p)
+    if p.anchor!="" {
+        for i in 0..rows.len() {
+            if a.issues[rows[i].idx].key==p.anchor { a.session.current.row=i; return }
+        }
+    }
+    if rows.len()>0 { a.session.current.row=bound(p.row,rows.len()) }
+}
+priv fn detail_length(a: App, p: Page) -> u64 {
+    let idx=locate(a,p.key)
+    if idx==a.issues.len() { return 0 }
+    let item=a.issues[idx]
+    match p.panel {
+        0 => 6,
+        1 => sub(description_lines(item,a.width-4).len()+1,sub(sizes(a,p,item).desc,2))+1,
+        2 => relations(a,item).len(),
+        _ => properties(item).len(),
+    }
+}
+priv fn shift(at: u64, n: u64, up: bool, delta: u64) -> u64 {
+    if up { sub(bound(at,n),delta) } else { bound(bound(at,n)+delta,n) }
+}
+priv fn vertical(mut a: App, up: bool, delta: u64) {
+    let p=a.session.current.clone()
+    if p.key=="" {
+        let n=grid(a,p).len()
+        a.session.current.row=shift(p.row,n,up,delta)
+        a.session.current.anchor=focus(a)
+    } else if p.panel==0 && locate(a,p.key)<a.issues.len() {
+        a.session.current.ancestor_key=""
+        let last=sub(ancestors(a,a.issues[locate(a,p.key)]).len(),1)
+        let at=shift(if p.pos==0 { p.ancestor } else { last+p.pos },last+6,up,delta)
+        a.session.current.ancestor=std.num.min(at,last)
+        a.session.current.pos=sub(at,last)
+    } else {
+        if p.panel==2 { a.session.current.relation_id="" }
+        if p.panel==3 { a.session.current.property_id="" }
+        let len=detail_length(a,p)
+        a.session.current.pos=shift(p.pos,len,up,delta)
+    }
+}
+priv fn horizontal(mut a: App, left: bool) {
+    let p=a.session.current.clone()
+    if p.key!="" { focus_panel(mut a,shift(p.panel,4,left,1));return }
+    if p.tab==1 {
+        a.session.current.col=shift(p.col,a.columns.len(),left,1)
+        vertical(mut a,false,0)
+    } else if p.tab==3 {
+        let rows=grid(a,p)
+        if p.row>=rows.len() { return }
+        let r=rows[p.row]
+        if r.branch && !a.blocked && left!=a.session.folds.contains(r.id) { toggle(mut a.session.folds,r.id) }
+        else if left && r.parent!="" {
+            for k in 0..rows.len() { if rows[k].id==r.parent { a.session.current.row=k } }
+        } else if !left && r.branch && p.row+1<rows.len() && rows[p.row+1].parent==r.id { vertical(mut a,false,1) }
+        a.session.current.anchor=focus(a)
+    }
+}
+priv fn find_text(mut a: App, reverse: bool, advance: bool) {
+    let p=a.session.current.clone()
+    let q=lower(a.query)
+    if q=="" { a.match_count="";return }
+    let hits: Vec<Page> = []
+    if p.key!="" {
+        let idx=locate(a,p.key)
+        if idx==a.issues.len() { return }
+        let i=a.issues[idx]
+        let values: Vec<str> = []
+        if p.panel==0 { values=[i.parent.clone(),i.title.clone(),i.status.clone(),i.user.clone(),i.reporter.clone(),i.labels.clone()] }
+        else if p.panel==1 { values=description_lines(i,a.width-4) }
+        else if p.panel==2 { for l in relations(a,i) { values.push("${l.label} ${l.key} ${l.title}") } }
+        else { values=properties(i) }
+        for j in 0..values.len() {
+            if lower(values[j]).contains(q) { let r=p.clone(); r.pos=j; hits.push(r) }
+        }
+    } else {
+        let n=if p.tab==1 { a.columns.len() } else { 1 }
+        for col in 0..n {
+            let page=p.clone()
+            page.col=col
+            let rows=grid(a,page)
+            for j in 0..rows.len() {
+                let i=a.issues[rows[j].idx]
+                if lower("${i.key} ${i.title} ${person(i)} ${i.labels} ${i.status} ${i.kind} ${i.parent} ${i.priority} ${i.reporter} ${i.sprint_name} ${i.points}p").contains(q) {
+                    let r=page.clone();r.row=j;r.anchor=i.key.clone();hits.push(r)
+                }
+            }
+        }
+    }
+    if hits.len()==0 { a.match_count="No matches"; return }
+    let pick: u64=0
+    if advance {
+        for j in 0..hits.len() {
+            if hits[j].row==p.row && hits[j].col==p.col && hits[j].pos==p.pos {
+                pick=if reverse { (j+hits.len()-1)%hits.len() } else { (j+1)%hits.len() }
+            }
+        }
+    }
+    a.match_count="${pick+1}/${hits.len()}"
+    a.session.current=hits[pick].clone()
+}
+priv fn refresh(mut a: App) needs { Host } {
+    if a.demo { return }
+    a.prefetched="";a.preview="";a.mr_scan=0
+    a.generation+=1
+    a.board_ready=false
+    a.backlog_ready=false
+    a.requested=[]
+    a.tree_order=[]
+    a.board_order=[];a.backlog_order=[]
+    for i in mut a.issues { i.details=false; i.column=9999; i.in_list=false; i.sprint=9999; i.checked=0 }
+    fetch_view(mut a)
+}
+priv fn modal(mut a: App, name: str) {
+    a.edited=false;a.form_error=""
+    a.modal=name.clone()
+    a.pick=0
+    a.input=""
+    a.caret=0
+    a.choices=[]
+    a.last_search=""
+    a.edit_key=focus(a)
+}
+priv fn add_link_choices(mut a:App,name:str,outward:str,inward:str) {
+    a.choices.push(Choice {label:"$outward (this issue → target) · $name",value:name.clone(),extra:"outward"})
+    a.choices.push(Choice {label:"$inward (target → this issue) · $name",value:name.clone(),extra:"inward"})
+}
+priv fn picker(mut a: App, name: str) needs { Host } {
+    modal(mut a,name)
+    let key=a.edit_key.clone()
+    if name=="Move" || name=="Status" && a.demo {
+        let groups=if a.session.current.tab==2 && name=="Move" { a.sprints.clone() } else { a.columns.clone() }
+        for j in 0..groups.len() {
+            if name=="Status" && groups[j].name==a.issues[locate(a,key)].status { continue }
+            let label=if name=="Status" { "${groups[j].name} · Move to ${groups[j].name}" } else { groups[j].name.clone() }
+            a.choices.push(Choice {label,value:"$j"})
+        }
+    } else if name=="Filter" || (a.demo && (name=="Assignee" || name=="Reporter")) {
+        let users: Vec<str> = []
+        if name=="Assignee" { a.choices.push(Choice { label:"Unassigned" }) }
+        for i in a.issues {
+            let u=if name=="Reporter" { i.reporter.clone() } else { person(i) }
+            if u!="" && !users.contains(u) && i.column<a.columns.len() { users.push(u.clone()); a.choices.push(Choice { label:u.clone(),value:u.clone() }) }
+        }
+    } else if name=="Search" || name=="Parent" || name=="Link issue" {
+        a.last_search="\x01"
+        for n in ordered(a) { let i=a.issues[n];if i.key!=key { a.choices.push(Choice { label:"${i.key} · ${i.kind} · ${i.status} · ${i.title}",value:i.key.clone() }) } }
+    } else if name=="Link type" && a.demo {
+        add_link_choices(mut a,"Blocks","blocks","is blocked by")
+        add_link_choices(mut a,"Relates","relates to","relates to")
+        add_link_choices(mut a,"Duplicate","duplicates","is duplicated by")
+        add_link_choices(mut a,"Cloners","clones","is cloned by")
+    } else if name=="Priority" && a.demo {
+        for s in ["Highest","High","Medium","Low","Lowest"] { a.choices.push(Choice { label:s.clone(),value:s.clone() }) }
+    } else { lookup(mut a,key,name) }
+}
+priv fn filter_board(mut a:App,who:str) {
+    if a.session.current.filter=="" { a.original=a.session.current.clone() }
+    a.selected=[]
+    a.session.current.filter=who.clone()
+    if who=="" { a.session.current.col=a.original.col;a.session.current.row=a.original.row }
+    else {
+        a.session.current.row=0
+        for n in 0..a.columns.len() {
+            if grid(a,Page {col:n,filter:who.clone()}).len()>0 { a.session.current.col=n;break }
+        }
+    }
+    a.session.current.anchor=focus(a)
+}
+priv fn standup(mut a: App, key: str) {
+    let running=a.deadline!=0
+    a.selected=[]
+    if key=="s" {
+        if a.speakers.len()>0 { a.speakers=[];filter_board(mut a,"");a.deadline=0;return }
+        for i in a.issues { if i.column<a.columns.len() && i.user!="" && !a.speakers.contains(i.user) { a.speakers.push(i.user.clone()) } }
+        if a.speakers.len()==0 { return }
+        let seed=a.now
+        for i in 1..a.speakers.len() { seed=(seed%2147483647)*48271; let j=seed%(i+1);let tmp=a.speakers[i].clone();a.speakers[i]=a.speakers[j].clone();a.speakers[j]=tmp }
+        a.speaker=0
+    } else if a.speakers.len()==0 { return }
+    else if key=="p" {
+        if a.deadline!=0 { a.paused_ms=sub(a.deadline,a.now);a.deadline=0 }
+        else { if a.seconds==0 { a.seconds=120;a.paused_ms=120000 };a.deadline=a.now+a.paused_ms }
+        return
+    } else if key=="\x0e" && a.speaker+1==a.speakers.len() {
+        a.speakers=[];filter_board(mut a,"");a.deadline=0;return
+    } else { a.speaker=if key=="\x0e" { a.speaker+1 } else { sub(a.speaker,1) } }
+    let who=a.speakers[a.speaker].clone()
+    filter_board(mut a,who)
+    a.seconds=120
+    a.paused_ms=120000
+    a.deadline=if running { a.now+120000 } else { 0 }
+}

@@ -1,0 +1,205 @@
+namespace bloody_jira
+
+priv const BG: str="15;17;23"
+priv const PANEL: str="22;26;35"
+priv const ALT: str="27;33;48"
+priv const BORDER: str="42;50;68"
+priv const BLUE: str="122;162;247"
+priv const CYAN: str="125;207;255"
+priv const TEXT: str="192;202;245"
+priv const WHITE: str="255;255;255"
+priv const DIM: str="86;95;137"
+priv const GREEN: str="158;206;106"
+priv const YELLOW: str="224;175;104"
+priv const ORANGE: str="255;158;100"
+priv const RED: str="247;118;142"
+priv const PURPLE: str="187;154;247"
+priv const SEL: str="47;59;92"
+priv const FAINT: str="35;43;68"
+priv fn tone(kind:str) -> str {
+    match lower(kind) { "epic"=>PURPLE,"story"=>GREEN,"sub-task"|"subtask"|"sub task"=>BLUE,"bug"=>RED,_=>CYAN }
+}
+priv fn len(s:str) -> u64 { std.text.char_count(s) }
+priv fn clip(s:str,w:u64) -> str { if len(s)>w { fit(s,w) } else { clean(s) } }
+priv fn fallback(s:str) -> str { if s=="" { "—" } else { s.clone() } }
+priv fn person(i:Issue) -> str { if i.user=="" { "Unassigned" } else { i.user.clone() } }
+priv fn style(fg:str,bg:str,bold:bool) -> str {
+    "\x1b[0;38;2;$fg;48;2;$bg${if bold { ";1" } else { "" }}m"
+}
+priv fn put(mut f:str,y:u64,x:u64,text:str,fg:str,bg:str,bold:bool) {
+    if text!="" { f.push("\x1b[${y};${x}H${style(fg,bg,bold)}${clean(text)}") }
+}
+priv fn panel(mut f:str,y:u64,x:u64,w:u64,h:u64,active:bool,bg:str) {
+    if h<2 || w<2 { return }
+    let edge=if active { BLUE } else { BORDER }
+    let bar=std.text.repeat("─",w-2)
+    let body="│${std.text.repeat(" ",w-2)}│"
+    put(mut f,y,x,"╭$bar╮",edge,bg,false)
+    for r in 1..h-1 { put(mut f,y+r,x,body,edge,bg,false) }
+    put(mut f,y+h-1,x,"╰$bar╯",edge,bg,false)
+}
+priv fn header(a:App,mut f:str) {
+    let p=a.session.current
+    let key=focus(a)
+    let starred=a.stars.contains(key)
+    let board=p.tab==1 && p.key==""
+    let w=a.width
+    let demo=if a.demo { " DEMO  " } else { "" }
+    let available=sub(w,22+len(demo)+(if p.key=="" { 0u64 } else { len(p.key)+4 }))
+    let round=a.speakers.len()>0
+    let action=if !board { "" } else if p.filter=="" { "a Assignee  ·  s Standup" } else { "  Esc clear  s Standup" }
+    let mode=if a.deadline!=0 { "pause" } else if a.seconds==0 { "restart" } else if a.paused_ms==120000 { "start" } else { "resume" }
+    let controls=if !board || available<42 { "" } else if available>=75 { "  p $mode  Ctrl-P prev  Ctrl-N next  s end" } else { "  ^P‹ ^N›" }
+    let bar=available>=103
+    let position="${if available>=55 { "Standup " } else { "" }}${a.speaker+1}/${a.speakers.len()}  "
+    let fixed=if round { len(position)+11+len(controls)+(if bar { 11u64 } else { 0u64 }) } else { len(action) }
+    let who=clip(if round { a.speakers[a.speaker] } else { p.filter },std.num.clamp(sub(available,fixed+12),4,26))
+    let left=sub(available,fixed+len(who)+15+(if starred { 2u64 } else { 0u64 }))
+    let nw=std.num.min(sub(left,17),38)
+    let title=if p.tab==3 { "All projects" } else if a.columns.len()==0 { "Jira" } else { a.name.clone() }
+    put(mut f,1,1,std.text.repeat(" ",w),TEXT,PANEL,false)
+    let x:u64=2
+    if left>=14 { put(mut f,1,x,"bloody-jira",BLUE,PANEL,true);x+=13 }
+    if nw>=8 { let s=clip(title,nw);put(mut f,1,x,s,TEXT,PANEL,true);x+=len(s)+2 }
+    let tabs=[" 1 Board "," 2 Backlog "," 3 ★ Favorites "]
+    for j in 0..3 {
+        let active=p.key=="" && p.tab==j+1
+        put(mut f,1,x,clip(tabs[j],sub(w,x)),if active { BG } else { DIM },if active { BLUE } else { PANEL },active || j==2)
+        x+=len(tabs[j]);if j==0 { x+=1 }
+    }
+    if starred { put(mut f,1,x," ★",YELLOW,PANEL,false);x+=2 }
+    if p.key!="" {
+        let i=locate(a,key)
+        put(mut f,1,x,clip("  ◆ $key",sub(w,x)),if i<a.issues.len() { tone(a.issues[i].kind) } else { CYAN },PANEL,true)
+        x+=4+len(key)
+    }
+    let name=if round { "$who  " } else if board { who.clone() } else { "" }
+    let right=if round { len(position)+len(name)+9+len(controls)+(if bar { 11u64 } else { 0u64 }) } else { len(name)+len(action) }
+    x=std.num.max(x,sub(w,right+len(demo)))
+    if x>=w { return }
+    put(mut f,1,x,clip(demo,w-x),BG,PURPLE,true);x+=len(demo)
+    if !round {
+        put(mut f,1,x,clip(name,sub(w,x)),CYAN,PANEL,true);x+=len(name)
+        put(mut f,1,x,clip(action,sub(w,x)),BLUE,PANEL,false);return
+    }
+    put(mut f,1,x,position,CYAN,PANEL,false);x+=len(position)
+    put(mut f,1,x,name,WHITE,PANEL,true);x+=len(name)
+    let color=if a.deadline==0 && a.seconds>0 { PURPLE } else if a.seconds<=10 { RED } else if a.seconds<=30 { YELLOW } else { GREEN }
+    if bar {
+        let filled=(a.seconds+11)/12
+        put(mut f,1,x,std.text.repeat("━",filled),color,PANEL,false)
+        put(mut f,1,x+filled,std.text.repeat("━",10-filled),BORDER,PANEL,false);x+=11
+    }
+    let clock=" ${if a.deadline==0 { "Ⅱ" } else { "▶" }} 0${a.seconds/60}:${if a.seconds%60<10 { "0" } else { "" }}${a.seconds%60} "
+    put(mut f,1,x,clip(clock,sub(w,x)),BG,color,true)
+    put(mut f,1,x+9,clip(controls,sub(w,x+9)),TEXT,PANEL,false)
+}
+priv fn hints(a:App) -> str {
+    let p=a.session.current
+    match a.modal {
+        "Help"=>return "Esc / q close help",
+        "Create"=>return "Ctrl-S create · Esc cancel",
+        "Labels"=>return "↑/↓ choose · Tab complete · Enter save · Esc cancel",
+        "Points"=>return "Enter save · Esc cancel",
+        "Search"|"Parent"|"Link issue"=>return "type to search · ↑/↓ choose · Enter select · Esc cancel",
+        "find"=>return "Enter first match · Esc cancel",
+        ""|"Open"=>{},
+        _=>return "type to filter · ↑/↓ choose · Enter apply · Esc cancel",
+    }
+    if a.query!="" { return "/${a.query} ${a.match_count} · n next · N previous · Esc clear" }
+    if p.key!="" {
+        if p.panel==0 {
+            let name=["parent","summary","status","assignee","reporter","labels"][bound(p.pos,6)].clone()
+            return "j/k field · e edit $name${if p.pos==0 { " · Enter open ancestor" } else { "" }}"
+        }
+        if p.panel==1 { return "e description · h header · l relations" }
+        if p.panel==2 { return "Enter open · n add · e edit · x remove" }
+        let idx=locate(a,p.key)
+        let n=if idx<a.issues.len() { a.issues[idx].mrs.len() } else { 0 }
+        if p.pos>0 && p.pos<=n { return "Enter browser${if has_viewer(a) { " · od diff" } else { "" }} · y copy MR" }
+        let edit=if property_editor(p.pos,n)!="" { " · Enter edit" } else { "" }
+        return "j/k property$edit${if n>0 { " · m jump to MRs" } else { "" }}"
+    }
+    if p.tab==3 { return "j/k row · h/l fold/expand · Enter open · f favorite · b blocked · r refresh" }
+    let nav=if p.tab==1 { "h/l column · a assignee" } else { "j/k issue" }
+    let selected=if a.selected.len()>0 { "m move ${a.selected.len()} · Esc clear" } else { "Space select" }
+    "$nav · $selected · c create"
+}
+// Only match text runs, never cursor coordinates or color escape sequences.
+priv fn highlight(frame:str,term:str) -> str {
+    let q=std.text.ascii_lower_str(term)
+    if q=="" { return frame.clone() }
+    let out=""
+    for part in frame.split("\x1b[") {
+        if part=="" { continue }
+        out.push("\x1b[")
+        let end=part.find("m") ?? part.len()
+        if !part.starts_with("0;38;2;") || end>=part.len() { out.push(part);continue }
+        let code=part[0..end+1].clone()
+        let text=part[end+1..part.len()].clone()
+        let folded=std.text.ascii_lower_str(text)
+        let active=code.contains("48;2;$SEL") || code.contains("48;2;$FAINT")
+        let color=style(BG,if active { YELLOW } else { CYAN },code.ends_with(";1m"))
+        out.push(code)
+        let from:u64=0
+        while from<text.len() {
+            let pos=folded.find_from(q,from) ?? text.len()
+            out.push(text[from..pos])
+            if pos==text.len() { break }
+            from=pos+q.len()
+            out.push("$color${text[pos..from]}\x1b[$code")
+        }
+    }
+    out
+}
+priv fn render(a:App) -> str {
+    let p=a.session.current
+    let w=a.width
+    let f="\x1b]0;${window_title(a)}\x07${style(TEXT,BG,false)}\x1b[H\x1b[2J"
+    header(a,mut f)
+    let prefix=f.len()
+    if a.modal!="" && a.modal!="find" && a.modal!="Open" { overlay(a,mut f) }
+    else if p.key!="" { detail(a,mut f) }
+    else if p.tab==3 { favorites(a,mut f) }
+    else if !a.board_ready && a.columns.len()==0 {
+        let label=if p.tab==1 { "Loading board…" } else { "Loading backlog…" }
+        put(mut f,a.height/2,1+(w-len(label)+1)/2,label,CYAN,BG,true)
+    }
+    else if p.tab==2 && !a.backlog_ready { put(mut f,2,1,"Loading backlog…",CYAN,BG,false) }
+    else { cards(a,mut f) }
+    if a.query!="" && (a.modal=="" || a.modal=="find") {
+        let marked=highlight(f[prefix..f.len()].clone(),a.query)
+        let before=f[0..prefix].clone()
+        f="$before$marked"
+    }
+    let note=if a.modal=="find" { "" } else if a.message=="" { "Ready — press ? for help" } else { a.message.clone() }
+    let success=note.starts_with("★") || note.starts_with("Removed") || note.starts_with("Saved") || note.starts_with("Moved") || note.starts_with("Undid") || note.starts_with("Redid") || note.starts_with("Created") || note.starts_with("Transitioned") || note.contains(" updated · ") || note.contains(" cleared · ") || note.contains(" saved · ") || note.starts_with("Added relation") || note.starts_with("Copied link")
+    let error=note.starts_with("Invalid story points") || note.contains(": HTTP ")
+    put(mut f,a.height-1,1," ${fit(note,w-2)} ",if a.message=="" { DIM } else if error { RED } else if success || note.starts_with("Updated relation") { GREEN } else { CYAN },PANEL,false)
+    if a.modal=="find" {
+        let scope=if p.key!="" { ["header","description","relations","properties"][p.panel].clone() } else { ["board","backlog","favorites"][p.tab-1].clone() }
+        put(mut f,a.height-1,2,"/",CYAN,PANEL,false)
+        if a.input=="" { put(mut f,a.height-1,3,"Find in $scope…","102;102;102",PANEL,false) }
+        else {
+            put(mut f,a.height-1,3,clip(a.input,w-3-len(a.match_count)),WHITE,PANEL,false)
+            put(mut f,a.height-1,w-len(a.match_count),a.match_count,CYAN,PANEL,false)
+        }
+    }
+    put(mut f,a.height,1," ${fit(hints(a),w-2)} ",DIM,PANEL,false)
+    if a.modal=="Open" { overlay(a,mut f) }
+    f.push("\x1b[0m")
+    f
+}
+
+priv fn window_title(a:App) -> str {
+    let p=a.session.current
+    if p.key!="" {
+        let idx=locate(a,p.key)
+        if idx<a.issues.len() { return clean("${p.key} ${a.issues[idx].title}").trim() }
+        return p.key.clone()
+    }
+    if p.tab==3 { return "Favorites" }
+    if p.tab==2 { return "Backlog" }
+    if !a.board_ready { return "Board" }
+    a.name.clone()
+}

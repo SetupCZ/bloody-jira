@@ -1,0 +1,157 @@
+namespace bloody_jira
+
+// The Lua runner travels with the binary. Only user-installed modules start it.
+priv fn lua_runner() -> str {
+    r#"local wire = io.stdout
+io.output(io.stderr)
+print = function(...) io.stderr:write(table.concat({...}, " "), "\n") end
+local function send(...)
+  local fields = {...}
+  for i,s in ipairs(fields) do fields[i] = tostring(s):gsub("%c", " ") end
+  wire:write(table.concat(fields, "\t"), "\n")
+  wire:flush()
+end
+local function decode(s)
+  return (s:gsub("%%(%x%x)", function(x) return string.char(tonumber(x,16)) end))
+end
+local function load_plugin()
+  local path = decode(io.read("l"))
+  local p = assert(loadfile(path, "t"))()
+  assert(type(p) == "table", "plugin must return a table")
+  assert(not p.instance or type(p.instance)=="string","instance must be a string")
+  local fields = {"ready", p.instance or ""}
+  for _,event in ipairs({"start","view","exit","diff"}) do
+    if p[event] then
+      assert(type(p[event]) == "function", event)
+      table.insert(fields,event); table.insert(fields,event)
+    end
+  end
+  for _,kind in ipairs({"keys","commands"}) do
+    for k,item in pairs(p[kind] or {}) do
+      assert(type(item.run) == "function" and type(item.label)=="string", k)
+      assert(kind=="keys" and k:match("^[!-~]$") and k~="q" or
+             kind=="commands" and k:match("^[a-z][a-z0-9-]*$"), "invalid binding: "..k)
+      table.insert(fields,kind..":"..k); table.insert(fields,item.label)
+    end
+  end
+  send(table.unpack(fields))
+  return p
+end
+local ok,p = pcall(load_plugin)
+if not ok then send("error",p); return end
+local function dispatch(line)
+  local event,arg,key,title,view,width,height,url = line:match("^(%S+)\t(.-)\t(.-)\t(.-)\t(.-)\t(%d+)\t(%d+)\t(.*)$")
+  local ctx = {key=decode(key), title=decode(title), view=view, width=tonumber(width),
+               height=tonumber(height), url=decode(url)}
+  if event=="diff" then ctx.mr_url=decode(arg) end
+  local fn = p[event]
+  if event=="commands" then
+    ctx.forward = function(id)
+      send("forward",id)
+      return io.read("l")
+    end
+  end
+  if event=="commands" or event=="keys" then fn=p[event][decode(arg)].run end
+  local result = fn(ctx)
+  if event=="diff" then assert(result==true,"viewer declined merge request"); result=nil end
+  if type(result)=="table" and result.open then send("open",result.open)
+  else send("ok",result or "") end
+end
+for line in io.lines() do
+  local success,err=pcall(dispatch,line)
+  if not success then send("error",err) end
+end"#
+}
+
+struct Binding { event:str, arg:str, label:str, worker:u64 }
+struct Plugins {
+    hooks:Vec<Binding> = [], modules:Vec<Module> = [], instance:str="", base:str="", last:str="", help:str=""
+    viewer:bool=false, observes_view:bool=false, failed:bool=false
+}
+struct Module { worker:u64, path:str }
+priv fn has_viewer(a:App) -> bool { a.plugins.viewer }
+priv fn app_help(a:App) -> str {
+    let text=help_text(has_viewer(a))
+    if a.plugins.help=="" { return text }
+    "$text\n\nPLUGINS${a.plugins.help}"
+}
+priv fn socket_name(base:str,id:str) -> str { "$base-${escape(id)}.sock" }
+priv fn plugin_reply(worker:u64,line:str,timeout:u64) -> Vec<str> needs { Host } {
+    if Host.plugin_call(worker,"$line\n",timeout)==0 { return ["error","Lua plugin stopped or timed out"] }
+    let fields=read_event().split("\t")
+    if fields.len()<2 { return ["error","Invalid Lua plugin response"] }
+    fields
+}
+priv fn register_plugin(mut p:Plugins,worker:u64,fields:Vec<str>) -> str {
+    if fields[0]!="ready" { return fields[1].clone() }
+    if fields[1]!="" && p.instance!="" { return "Instance already registered" }
+    let hooks:Vec<Binding> = []
+    let n:u64=2
+    while n+1<fields.len() {
+        let parts=fields[n].split(":")
+        let event=parts[0].clone()
+        let arg=if parts.len()>1 { parts[1].clone() } else { "" }
+        if arg!="" || event=="diff" {
+            for h in p.hooks { if h.event==event && h.arg==arg { return "Duplicate plugin action: ${fields[n]}" } }
+        }
+        hooks.push(Binding {event,arg,label:fields[n+1].clone(),worker})
+        n+=2
+    }
+    if fields[1]!="" { p.instance=fields[1].clone() }
+    for h in hooks {
+        if h.event=="keys" { p.help.push("\n  ${h.arg}  ${h.label}") }
+        if h.event=="diff" { p.viewer=true }
+        if h.event=="view" { p.observes_view=true }
+        p.hooks.push(h.clone())
+    }
+    ""
+}
+priv fn discover(mut a:App) needs { Host,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    let root=setting([],"",["XDG_CONFIG_HOME"],std.path.join(env("HOME"),".config"))
+    let dir=setting([],"",["BLOODY_JIRA_PLUGIN_DIR"],std.path.join(root,"bloody-jira/plugins"))
+    if !dir.starts_with("/") || !(std.sys.Fs.exists(dir) ?? false) { return }
+    let paths:Vec<str> = []
+    let entries=try std.sys.Fs.list(dir)
+    let .Ok(files)=entries else { std.sys.Stdio.write_out("Cannot read plugin directory: $dir\n")?;return }
+    for entry in files {
+        if entry.name.ends_with(".lua") && !entry.name.starts_with(".") { paths.push(std.path.join(dir,entry.name)) }
+    }
+    paths.sort()
+    for path in paths {
+        let id=Host.plugin_start(lua_runner())
+        if id==0 { std.sys.Stdio.write_out("Cannot start Lua plugin: $path\n")?;continue }
+        let fields=plugin_reply(id,escape(path),2000)
+        let error=register_plugin(mut a.plugins,id,fields)
+        if error!="" { std.sys.Stdio.write_out("$path: ${clean(error)}\n")? }
+        else { a.plugins.modules.push(Module {worker:id,path:clean(path)}) }
+    }
+}
+
+priv fn plugin_event(mut a:App,event:str,arg:str) -> bool needs { Host } {
+    let handled=false
+    for i in 0..a.plugins.hooks.len() {
+        if a.plugins.hooks[i].event!=event || a.plugins.hooks[i].arg!="" && a.plugins.hooks[i].arg!=arg { continue }
+        let worker=a.plugins.hooks[i].worker
+        handled=true
+        let key=if event=="diff" { a.edit_key.clone() } else { focus(a) }
+        let page=a.session.current
+        let view=if page.key!="" { "issue" } else if page.tab==2 { "backlog" } else if page.tab==3 { "favorites" } else { "board" }
+        let url=if a.url!="" && key!="" { "${a.url}/browse/$key" } else { "" }
+        let line="$event\t${escape(arg)}\t${escape(key)}\t${escape(window_title(a))}\t$view\t${a.width}\t${a.height}\t${escape(url)}"
+        let reply=plugin_reply(worker,line,if event=="view" { 1000 } else { 5000 })
+        let attempts:u64=0
+        while event=="commands" && reply[0]=="forward" && attempts<128 {
+            let result=if a.demo || !valid_key(key) { 0 } else { Host.forward(socket_name(a.plugins.base,reply[1]),key) }
+            reply=plugin_reply(worker,if result==1 { "ok" } else if result==2 { "busy" } else { "missing" },5000)
+            attempts+=1
+        }
+        if reply[0]=="open" && valid_key(reply[1]) && event!="commands" && event!="exit" {
+            open_issue(mut a,reply[1]);a.dirty=true
+        } else if reply[0]!="ok" || reply[1]!="" {
+            if reply[0]!="ok" { a.plugins.failed=true }
+            a.message=clean(reply[1]);a.message_until=0;a.dirty=true
+            if event=="diff" { return false }
+        }
+    }
+    handled
+}

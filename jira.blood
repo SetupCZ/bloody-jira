@@ -1,0 +1,652 @@
+namespace bloody_jira
+
+priv fn escape(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u64()
+        if b>=48 && b<=57 || b>=65 && b<=90 || b>=97 && b<=122 || b==45 || b==46 || b==95 {
+            std.text.push_char(mut out,std.text.Char(b.to_u32()))
+        } else {
+            out.push("%")
+            std.text.push_char(mut out,std.text.Char(hex.byte(b/16).to_u32()))
+            std.text.push_char(mut out,std.text.Char(hex.byte(b%16).to_u32()))
+        }
+    }
+    out
+}
+priv fn field(c: std.json.Cursor, name: str) -> str { if (try c.field(name)) is .Ok(v) { return v.as_str() ?? "" }; "" }
+priv fn nested(c: std.json.Cursor, name: str, subfield: str) -> str {
+    if (try c.field(name)) is .Ok(v) { return field(v,subfield) }
+    ""
+}
+priv fn elements(c: std.json.Cursor, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(items) = try c.field(name) else { return out }
+    let iter = items
+    while true {
+        let .Some(child) = iter.next_elem() ?? .None else { break }
+        if (try child.raw()) is .Ok(bytes) { out.push(std.text.from_utf8_slice(bytes) ?? "") }
+    }
+    out
+}
+priv fn adf_text(c: std.json.Cursor, depth: u64, rich:bool) -> str {
+    if depth > 48 { return "" }
+    let kind = field(c,"type")
+    if kind=="text" {
+        let text=field(c,"text")
+        if !rich || text.trim()=="" { return text }
+        let marked=text.trim()
+        for data in elements(c,"marks") {
+            let mark=field(std.json.Cursor.new(data),"type")
+            let token=match mark { "code"=>"`","strong"=>"**","em"=>"*","strike"=>"~~",_=>"" }
+            marked="$token$marked$token"
+        }
+        return text.replace(text.trim(),marked)
+    }
+    if kind=="hardBreak" { return "\n" }
+    if kind=="mention" { return nested(c,"attrs","text") }
+    if kind=="inlineCard" || kind=="blockCard" || kind=="embedCard" { return nested(c,"attrs","url") }
+    if kind=="emoji" { return nested(c,"attrs","text") }
+    if kind=="status" { return "[${nested(c,"attrs","text")}]" }
+    let parts:Vec<str> = []
+    for data in elements(c,"content") {
+        let s=adf_text(std.json.Cursor.new(data),depth+1,rich)
+        if kind=="bulletList" || kind=="orderedList" {
+            let marker=if kind=="orderedList" { "${parts.len()+1}. " } else { "- " }
+            parts.push("$marker${s.replace("\n","\n  ")}")
+        } else { parts.push(s) }
+    }
+    let sep=match kind { "doc"=>if rich { "\n\n" } else { "\n" },"bulletList"|"orderedList"|"listItem"|"taskList"=>"\n",_=>"" }
+    let text=std.text.join(parts,sep)
+    if kind=="heading" {
+        let level=if (try c.field("attrs")) is .Ok(attrs) { attrs.u64_or("level",1) ?? 1 } else { 1 }
+        return "${std.text.repeat("#",std.num.clamp(level,1,6))} $text"
+    }
+    if kind=="taskItem" { return "- [${if nested(c,"attrs","state")=="DONE" { "x" } else { " " }}] $text" }
+    if kind=="codeBlock" && rich { return "```${nested(c,"attrs","language")}\n$text\n```" }
+    if kind=="blockquote" { return "> $text" }
+    if kind=="rule" { return "---" }
+    text
+}
+priv fn adf(c:std.json.Cursor,depth:u64) -> str { adf_text(c,depth,false) }
+priv fn names(f:std.json.Cursor,key:str) -> str {
+    let out:Vec<str> = []
+    for data in elements(f,key) { out.push(field(std.json.Cursor.new(data),"name")) }
+    std.text.join(out,", ")
+}
+priv fn timestamp(s:str) -> str {
+    if s.len()<16 { return s.clone() }
+    let n=s.len()
+    let iso=if s.byte(n-5)==43 || s.byte(n-5)==45 { "${s[0..n-2]}:${s[n-2..n]}" } else { s.clone() }
+    if (try std.time.parse_rfc3339(iso)) is .Ok(date) {
+        let utc=std.time.format_rfc3339(date)
+        return "${utc[0..16].clone().replace("T"," ")}Z"
+    }
+    "${s[0..16].clone().replace("T"," ")}Z"
+}
+priv fn parse_issue(raw: std.json.Cursor, points: str) -> Issue fails { std.json.Bad } {
+    let f = raw.field("fields")?
+    let key = raw.field("key")?.as_str()?
+    let status = f.field("status")?
+    let item = Issue { key, title: field(f,"summary"), kind: nested(f,"issuetype","name"), user: nested(f,"assignee","displayName"),
+        status: field(status,"name"), status_id: field(status,"id"), category: nested(status,"statusCategory","key"),
+        reporter: nested(f,"reporter","displayName"), priority: nested(f,"priority","name"), parent: nested(f,"parent","key") }
+    item.sprint_name=nested(f,"sprint","name")
+    item.components=names(f,"components");item.versions=names(f,"fixVersions")
+    item.created=timestamp(field(f,"created"));item.updated=timestamp(field(f,"updated"));item.resolution=nested(f,"resolution","name")
+    for data in elements(f,"subtasks") { item.children.push(field(std.json.Cursor.new(data),"key")) }
+    if (try f.field(points)) is .Ok(v) { if (try v.as_f64()) is .Ok(n) { item.points = "$n";if item.points.ends_with(".0") { item.points=item.points.replace(".0","") } } }
+    let labels: Vec<str> = []
+    for data in elements(f,"labels") { let label = std.json.Cursor.new(data); labels.push(label.as_str() ?? "") }
+    item.labels = std.text.join(labels,", ")
+    if (try f.field("description")) is .Ok(desc) {
+        item.body = desc.as_str() ?? adf(desc,0)
+        item.markdown=desc.as_str() ?? adf_text(desc,0,true)
+        item.details = true
+    }
+    for data in elements(f,"issuelinks") { let link = std.json.Cursor.new(data);
+        for dir in ["inward","outward"] {
+            if (try link.field("${dir}Issue")) is .Ok(other) {
+                let target=field(other,"key")
+                let seen=false
+                for existing in item.links { if existing.key==target { seen=true } }
+                if !seen { item.links.push(Link { key: target, title: nested(other,"fields","summary"), label: nested(link,"type",dir), id: field(link,"id") }) }
+            }
+        }
+    }
+    item
+}
+priv fn merge_item(mut a: App, move item: Issue) {
+    let idx = locate(a,item.key)
+    if idx==a.issues.len() { a.issues.push(item); return }
+    let old = a.issues[idx]
+    if !item.details {
+        if item.body=="" { item.body=old.body.clone() }
+        item.markdown=old.markdown.clone();item.children=old.children.clone()
+        item.details=old.details; item.links=old.links.clone();item.loaded_at=old.loaded_at
+        item.components=old.components.clone();item.versions=old.versions.clone()
+        item.created=old.created.clone();item.updated=old.updated.clone();item.resolution=old.resolution.clone()
+    }
+    if item.sprint_name=="" && !item.in_list { item.sprint_name=old.sprint_name.clone() }
+    item.mrs=old.mrs.clone()
+    item.checked=old.checked
+    if item.column==9999 { item.column=old.column }
+    if !item.in_list { item.sprint=old.sprint;item.sprint_id=old.sprint_id.clone() }
+    item.in_list=item.in_list || old.in_list
+    a.issues[idx]=item
+}
+priv fn request(mut a: App, move job: Job, path: str, method: str, body: str) needs { Host } {
+    if a.demo { return }
+    job.id = a.seq
+    job.generation = a.generation
+    a.seq+=1
+    if Host.send(job.id,"${a.url}$path",a.auth,method,body)==1 { a.jobs.push(job) } else { a.message="Could not queue Jira request" }
+}
+priv fn get(mut a: App, op: str, k: str, path: str) needs { Host } {
+    for job in a.jobs { if job.op==op && job.key==k && job.generation==a.generation { return } }
+    request(mut a,Job { op: op.clone(), key: k.clone() },path,"GET","")
+}
+priv fn board_path(a: App) -> str { "/rest/agile/1.0/board/${a.board}" }
+priv fn api_path(a: App, key: str) -> str { "${a.api}/issue/${escape(key)}" }
+priv fn fields(a: App) -> str { "summary,status,issuetype,priority,assignee,reporter,parent,labels,sprint,${a.points}${if a.flagged=="" { "" } else { ",${a.flagged}" }}" }
+priv fn issue_path(a:App,k:str) -> str { "${api_path(a,k)}?fields=${fields(a)},description,issuelinks,subtasks,components,fixVersions,created,updated,resolution" }
+priv fn list_path(a: App, op: str, start: u64) -> str {
+    let path = board_path(a)
+    let endpoint = if op=="board" { "issue" } else { "backlog" }
+    let ids: Vec<str> = []
+    for g in a.columns { if lower(g.name)=="done" { ids=g.ids.clone() } }
+    let condition = if ids.len()>0 { "status NOT IN (${std.text.join(ids,",")})" } else { "statusCategory != Done" }
+    let jql = if op=="board" { "&jql=${escape("$condition OR updated > \"-15d\"")}" } else { "" }
+    "$path/$endpoint?startAt=$start&maxResults=100&fields=${fields(a)}$jql"
+}
+priv fn search_path(a: App, jql: str, token: str) -> str {
+    let base = if a.api=="/rest/api/3" { "/rest/api/3/search/jql" } else { "/rest/api/2/search" }
+    let next = if token=="" { "" } else if base.ends_with("jql") { "&nextPageToken=${escape(token)}" } else { "&startAt=$token" }
+    "$base?jql=${escape(jql)}&maxResults=100$next&fields=${fields(a)}"
+}
+priv fn load_board(mut a: App) needs { Host } {
+    if a.demo || a.board_ready { return }
+    let url = if a.board=="" { "/rest/agile/1.0/board?projectKeyOrId=${escape(a.project)}" } else { "${board_path(a)}/configuration" }
+    get(mut a,"config","",url)
+}
+priv fn load_tree(mut a: App, keys: Vec<str>, roots: bool) needs { Host } {
+    let batch: Vec<str> = []
+    for k in keys {
+        if valid_key(k) && (roots || !a.requested.contains(k)) {
+            batch.push(k.clone())
+            if !roots { a.requested.push(k.clone()) }
+        }
+    }
+    let name = if roots { "key" } else { "parent" }
+    let i: u64 = 0
+    while i<batch.len() {
+        let end = std.num.min(batch.len(),i+50)
+        let q = "$name in (${std.text.join(batch.slice(i,end),",")}) ORDER BY Rank ASC"
+        let path = search_path(a,q,"")
+        get(mut a,"tree",q,path)
+        i=end
+    }
+}
+priv fn fetch_view(mut a: App) needs { Host } {
+    if a.demo { return }
+    let p = a.session.current.clone()
+    if p.key!="" {
+        let idx = locate(a,p.key)
+        if idx==a.issues.len() || !a.issues[idx].details || a.issues[idx].loaded_at+30000<=a.now {
+            if a.prefetched==p.key && a.prefetch_at+30000>a.now && a.preview!="" {
+                let raw=a.preview.clone()
+                a.preview=""
+                if (try detail_response(mut a,std.json.Cursor.new(raw))) is .Ok(_) { return }
+            }
+            for job in mut a.jobs {
+                if job.generation==a.generation && job.op=="prefetch" && job.key==p.key { job.op="detail";return }
+            }
+            let url = issue_path(a,p.key)
+            get(mut a,"detail",p.key,url)
+        }
+        return
+    }
+    if p.tab==3 {
+        if !a.flag_loaded && a.stars.len()>0 {
+            let url="${a.api}/field"
+            get(mut a,"flags","",url);return
+        }
+        let keys=a.stars.clone()
+        load_tree(mut a,keys,true)
+        return
+    }
+    load_board(mut a)
+    if p.tab==2 && !a.backlog_ready && a.board!="" {
+        let path = "${board_path(a)}/sprint?state=active,future"
+        get(mut a,"sprints","",path)
+    }
+}
+priv fn load_list(mut a: App, job: Job, c: std.json.Cursor) needs { Host } fails { std.json.Bad } {
+    let next: Vec<str> = []
+    let values = elements(c,"issues")
+    for data in values { let raw = std.json.Cursor.new(data);
+        let item = parse_issue(raw,a.points)?
+        let f = raw.field("fields")?
+        item.flag = a.flagged!="" && elements(f,a.flagged).len()>0
+        if job.op=="children" || job.op=="related" { item.details=false }
+        if job.op=="children" {
+            let parent=locate(a,item.parent)
+            if parent<a.issues.len() && !a.issues[parent].children.contains(item.key) { a.issues[parent].children.push(item.key.clone()) }
+        }
+        if job.op=="board" || job.op=="backlog" {
+            let index=locate(a,item.key)
+            if job.op=="board" { a.board_order.push(index) }
+            else {
+                if a.board_order.contains(index) { continue }
+                a.backlog_order.push(index)
+            }
+            item.in_list=true
+            if job.op=="board" {
+                for j in 0..a.columns.len() { if a.columns[j].ids.contains(item.status_id) { item.column=j } }
+            }
+            if (try f.field("sprint")) is .Ok(sprint) {
+                let id = sprint.u64_or("id",0) ?? 0
+                item.sprint_id="$id"
+                for j in 0..a.sprints.len() { if a.sprints[j].id=="$id" { item.sprint=j } }
+            }
+        } else if job.op=="tree" {
+            if !a.tree_order.contains(item.key) { a.tree_order.push(item.key.clone()) }
+            if !(f.field("issuetype")?.bool_or("subtask",false) ?? false) { next.push(item.key.clone()) }
+        }
+        merge_item(mut a,item)
+    }
+    let start = c.u64_or("startAt",0) ?? 0
+    let total = c.u64_or("total",0) ?? 0
+    let more = values.len()>0 && start+values.len()<total
+    if job.op=="board" || job.op=="backlog" {
+        if more {
+            let n=start+values.len()
+            let path=list_path(a,job.op,n)
+            get(mut a,job.op,"$n",path)
+        } else if job.op=="board" { a.board_ready=true } else { a.backlog_ready=true }
+    } else {
+        let token = if more { "${start+values.len()}" } else { field(c,"nextPageToken") }
+        if token!="" {
+            let path="${search_path(a,job.key,token)}${if job.op=="children" || job.op=="related" { ",description" } else { "" }}"
+            get(mut a,job.op,job.key,path)
+        }
+        if job.op=="tree" { load_tree(mut a,next,false) }
+    }
+}
+
+test "Jira Cloud description and metadata" {
+    let raw = std.json.Cursor.new(r#"{"key":"A-1","fields":{"summary":"Test","status":{"name":"Done"},"description":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Test body"}]}]}}}"#)
+    let issue = parse_issue(raw,"points")?
+    assert issue.body == "Test body"
+    assert lane(issue) == 4
+    assert escape("A & B") == "A%20%26%20B"
+}
+priv fn load_config(mut a: App, c: std.json.Cursor) needs { Host } fails { std.json.Bad } {
+    if a.board=="" {
+        let first = c.field("values")?.index(0)?
+        a.board="${first.field("id")?.as_u64()?}"
+        load_board(mut a)
+        return
+    }
+    let config=c.field("columnConfig")?
+    a.name=c.str_or("name","Jira") ?? "Jira"
+    a.columns=[]
+    for data in elements(config,"columns") {
+        let col=std.json.Cursor.new(data)
+        let name=field(col,"name")
+        if lower(name)=="backlog" { continue }
+        let ids: Vec<str> = []
+        for entry in elements(col,"statuses") { ids.push(field(std.json.Cursor.new(entry),"id")) }
+        a.columns.push(Group { name,ids })
+    }
+    let path=list_path(a,"board",0)
+    get(mut a,"board","0",path)
+}
+priv fn load_sprints(mut a: App, c: std.json.Cursor) needs { Host } {
+    a.sprints=[]
+    let values=elements(c,"values")
+    for state in ["active","future"] {
+        for data in values {
+            let item=std.json.Cursor.new(data)
+            if field(item,"state")!=state { continue }
+            let id=item.u64_or("id",0) ?? 0
+            a.sprints.push(Group { name: field(item,"name"), id: "$id",active:state=="active" })
+        }
+    }
+    a.sprints.push(Group { name: "Backlog" })
+    for i in mut a.issues {
+        if !i.in_list { continue }
+        i.sprint=a.sprints.len()-1
+        for j in 0..a.sprints.len() { if a.sprints[j].id==i.sprint_id { i.sprint=j } }
+    }
+    let path=list_path(a,"backlog",0)
+    get(mut a,"backlog","0",path)
+}
+priv fn detail_response(mut a: App, c: std.json.Cursor) needs { Host } fails { std.json.Bad } {
+    let item=parse_issue(c,a.points)?
+    item.details=true
+    item.loaded_at=a.now
+    let key=item.key.clone()
+    let parent=item.parent.clone()
+    let extra:Vec<str> = []
+    if valid_key(parent) { extra.push(parent.clone()) }
+    for l in item.links { if valid_key(l.key) { extra.push(l.key.clone()) } }
+    merge_item(mut a,item)
+    let f=c.field("fields")?
+    if parent!="" && locate(a,parent)==a.issues.len() {
+        if (try parse_issue(f.field("parent")?,a.points)) is .Ok(other) { merge_item(mut a,other) }
+    }
+    if valid_key(key) {
+        let q="parent = $key"
+        let path="${search_path(a,q,"")},description"
+        get(mut a,"children",q,path)
+        let mr="${api_path(a,key)}/remotelink"
+        if a.issues[locate(a,key)].checked==0 || a.issues[locate(a,key)].checked+300000<a.now { get(mut a,"mrs",key,mr) }
+        if extra.len()>0 {
+            let rel="key in (${std.text.join(extra,",")})"
+            let url="${search_path(a,rel,"")},description"
+            get(mut a,"related",rel,url)
+        }
+    }
+    if a.session.current.tab==1 { load_board(mut a) }
+}
+priv fn lookup(mut a: App, key: str, kind: str) needs { Host } {
+    if a.demo { return }
+    let path=api_path(a,key)
+    let api=a.api.clone()
+    match kind {
+        "Assignee" | "Reporter" => get(mut a,kind,key,"$api/user/assignable/search?issueKey=$key&maxResults=1000"),
+        "Status" => get(mut a,kind,key,"$path/transitions"),
+        "Priority" => get(mut a,kind,key,"$api/priority"),
+        "Link type" => get(mut a,kind,key,"$api/issueLinkType"),
+        _ => {},
+    }
+}
+priv fn search_issues(mut a:App,picker_first:bool) needs { Host } {
+    let input=a.input.clone()
+    let op=a.modal.clone()
+    let query=input.trim()
+    a.last_search=input.clone()
+    if picker_first && query!="" {
+        let path="${a.api}/issue/picker?query=${escape(query)}"
+        request(mut a,Job {op:"issue-picker",key:input,param:op},path,"GET","")
+        return
+    }
+    let term=query.replace("\\","\\\\").replace("\"","\\\"")
+    let project=if valid_key(a.edit_key) { a.edit_key.split("-")[0].clone() } else { "" }
+    let prefix=if project=="" { "" } else { "$project-" }
+    let upper=std.text.upper(term)
+    let q=if term=="" {
+        if project!="" { "project = \"$project\" ORDER BY updated DESC" } else { "ORDER BY updated DESC" }
+    } else { "(key = \"$upper\" OR key = \"$prefix$upper\" OR summary ~ \"$term*\") ORDER BY updated DESC" }
+    let path=search_path(a,q,"").replace("maxResults=100","maxResults=20")
+    get(mut a,op,input,path)
+}
+priv fn picked_issues(mut a:App,c:std.json.Cursor) {
+    a.choices=[]
+    let seen:Vec<str> = []
+    for section in elements(c,"sections") {
+        for raw in elements(std.json.Cursor.new(section),"issues") {
+            let item=std.json.Cursor.new(raw)
+            let key=field(item,"key")
+            if !valid_key(key) || key==a.edit_key || seen.contains(key) { continue }
+            seen.push(key.clone())
+            let summary=field(item,"summaryText")
+            let title=if summary!="" { summary.clone() } else { field(item,"summary") }
+            a.choices.push(Choice {label:"$key · $title",value:key})
+            if seen.len()==20 { return }
+        }
+    }
+}
+priv fn options_response(mut a: App, job: Job, data: str) {
+    if a.modal!=job.op { return }
+    let wrapped="{\"items\":$data}"
+    let obj=std.json.Cursor.new(data)
+    let items=match job.op {
+        "Status" => elements(obj,"transitions"), "Link type" => elements(obj,"issueLinkTypes"),
+        "Search" | "Parent" | "Link issue" => elements(obj,"issues"),
+        _ => elements(std.json.Cursor.new(wrapped),"items"),
+    }
+    if (job.op=="Search" || job.op=="Parent" || job.op=="Link issue") && job.key!=a.input { return }
+    a.choices=[]
+    if job.op=="Assignee" { a.choices.push(Choice { label: "Unassigned" }) }
+    for row in items {
+        let item=std.json.Cursor.new(row)
+        let id=field(item,"id")
+        let name=field(item,"name")
+        if job.op=="Link type" {
+            add_link_choices(mut a,name,field(item,"outward"),field(item,"inward"))
+        } else if job.op=="Assignee" || job.op=="Reporter" {
+            let user=if a.api=="/rest/api/3" { field(item,"accountId") } else { name.clone() }
+            a.choices.push(Choice { label: field(item,"displayName"), value: user })
+        } else if job.op=="Priority" || job.op=="Status" {
+            a.choices.push(Choice { label: if job.op=="Priority" { name.clone() } else { "${nested(item,"to","name")} · $name" }, value: id })
+        } else {
+            let key=field(item,"key")
+            if key!=a.edit_key && (try item.field("fields")) is .Ok(f) {
+                a.choices.push(Choice { label: "$key · ${nested(f,"issuetype","name")} · ${nested(f,"status","name")} · ${field(f,"summary")}", value: key })
+            }
+        }
+    }
+}
+priv fn mr_response(mut a: App, job: Job, data: str) {
+    let idx=locate(a,job.key)
+    if idx==a.issues.len() { return }
+    let wrapped="{\"items\":$data}"
+    for row in elements(std.json.Cursor.new(wrapped),"items") {
+        let obj=std.json.Cursor.new(row)
+        let url=nested(obj,"object","url")
+        let title=nested(obj,"object","title")
+        if !url.starts_with("${a.git}/") { continue }
+        let parts=url.split("/-/merge_requests/")
+        if parts.len()!=2 { continue }
+        let iid=parts[1].split("?")[0].split("#")[0].clone()
+        if (std.num.parse_u64(iid) ?? 0)==0 { continue }
+        let project=parts[0].replace("${a.git}/","")
+        let exists=false
+        for m in a.issues[idx].mrs { if m.key==url { exists=true } }
+        if !exists { a.issues[idx].mrs.push(Link { key: url,title,label: iid,id: project }) }
+    }
+    a.issues[idx].checked=a.now
+}
+priv fn submit_fields(mut a: App, key: str, values: str,success:str) needs { Host } {
+    let path=api_path(a,key)
+    request(mut a,Job { op: "saved",key: key.clone(),success:success.clone() },path,"PUT","{\"fields\":{$values}}")
+}
+priv fn description(a: App, text: str) -> str {
+    if a.api=="/rest/api/2" { return quote(text) }
+    let parts: Vec<str> = []
+    for block in text.replace("\r\n","\n").split("\n\n") {
+        if block.trim()=="" { continue }
+        let content:Vec<str> = []
+        for line in block.trim().split("\n") {
+            if content.len()>0 { content.push("{\"type\":\"hardBreak\"}") }
+            content.push("{\"type\":\"text\",\"text\":${quote(line)}}")
+        }
+        parts.push("{\"type\":\"paragraph\",\"content\":[${std.text.join(content,",")}]}")
+    }
+    "{\"type\":\"doc\",\"version\":1,\"content\":[${std.text.join(parts,",")}]}"
+}
+priv fn user_json(a: App, id: str) -> str {
+    if id=="" { return "null" }
+    let attr=if a.api=="/rest/api/3" { "accountId" } else { "name" }
+    "{\"$attr\":${quote(id)}}"
+}
+priv fn create_issue(mut a: App) needs { Host } {
+    let f=a.form.clone()
+    f[2]=std.text.upper(a.form[2].trim());f[3]=if f[4]=="Epic" { "" } else { std.text.upper(a.form[3].trim()) }
+    if f[0].trim()=="" { a.form_error="Enter a summary";return }
+    if !valid_key("${f[2]}-1") { a.form_error="Enter a project key";return }
+    if (f[4]=="Sub-task" || f[3]!="") && !valid_key(f[3]) { a.form_error="Enter a parent issue key";return }
+    a.form_error=""
+    if a.demo {
+        let last:u64=0
+        for i in mut a.issues {
+            if i.key.starts_with("${f[2]}-") { last=std.num.max(last,std.num.parse_u64(i.key.split("-")[1]) ?? 0) }
+            i.rank+=1
+        }
+        let key="${f[2]}-${last+1}"
+        a.issues.push(Issue { key: key.clone(),title:f[0].clone(),body:f[1].clone(),kind:f[4].clone(),parent:f[3].clone(),user:if a.assign { "Mira Vale" } else { "" },status:"To Do",column:0,in_list:true,details:true })
+        a.modal=""
+        a.message="Created $key";a.message_until=a.now+4500
+        visit(mut a,Page { key,tab:a.session.current.tab })
+        return
+    }
+    if a.assign && a.me=="" {
+        let path="${a.api}/myself"
+        get(mut a,"me","",path)
+        a.modal="Identifying user"
+        return
+    }
+    let body="{\"fields\":{\"project\":{\"key\":${quote(f[2])}},\"issuetype\":{\"name\":${quote(f[4])}},\"summary\":${quote(f[0])}"
+    if f[1]!="" { body.push(",\"description\":${description(a,f[1])}") }
+    if f[3]!="" { body.push(",\"parent\":{\"key\":${quote(f[3])}}") }
+    if a.assign { body.push(",\"assignee\":${user_json(a,a.me)}") }
+    body.push("}}")
+    let url="${a.api}/issue"
+    request(mut a,Job { op:"created" },url,"POST",body)
+    a.modal="Creating…"
+}
+priv fn receive(mut a: App, job: Job, data: str, code: u64) needs { Host } fails { std.json.Bad } {
+    let c=std.json.Cursor.new(data)
+    if job.op=="sprints" { load_sprints(mut a,c);return }
+    if job.op=="issue-picker" {
+        if job.param!=a.modal || job.key!=a.input { return }
+        if code>=200 && code<300 { picked_issues(mut a,c) }
+        if code<200 || code>=300 || a.choices.len()==0 { search_issues(mut a,false) }
+        return
+    }
+    if code<200 || code>=300 {
+        if job.op=="mrs" || job.op=="related" || job.op=="prefetch" { return }
+        if job.op=="flags" { a.flag_loaded=true;fetch_view(mut a);return }
+        if job.op=="transition" || job.op=="moved" { finish_change(mut a,job.key,false); return }
+        if job.op=="me" || job.op=="created" { a.modal="Create" }
+        a.message="${job.op}: HTTP $code ${fit(data,90)}"
+        return
+    }
+    match job.op {
+        "config" => load_config(mut a,c)?,
+        "prefetch" => { if a.prefetched==job.key { a.preview=data.clone() };return },
+        "detail" => detail_response(mut a,c)?,
+        "flags" => {
+            let obj="{\"items\":$data}"
+            for entry in elements(std.json.Cursor.new(obj),"items") {
+                let v=std.json.Cursor.new(entry)
+                if field(v,"name")=="Flagged" { a.flagged=field(v,"id") }
+            }
+            a.flag_loaded=true;fetch_view(mut a)
+        },
+        "board" | "backlog" | "tree" | "children" | "related" => {
+            load_list(mut a,job,c)?
+            if job.op=="related" {
+                let idx=locate(a,a.session.current.key)
+                if idx<a.issues.len() {
+                    let trail=ancestors(a,a.issues[idx])
+                    if trail.len()>0 && trail.len()<20 && valid_key(trail[0]) && locate(a,trail[0])==a.issues.len() {
+                        let q="key = ${trail[0]}"
+                        if q!=job.key { let url=search_path(a,q,"");get(mut a,"related",q,url) }
+                    }
+                }
+            }
+        },
+        "mrs" => mr_response(mut a,job,data),
+        "transition" => transition(mut a,job,c),
+        "moved" => finish_change(mut a,job.key,true),
+        "saved" => { a.message=job.success.clone();a.message_until=a.now+4500;refresh(mut a) },
+        "replace" => {
+            let path="${a.api}/issueLink/${escape(job.param)}"
+            request(mut a,Job { op:"saved",key:job.key.clone(),success:job.success.clone() },path,"DELETE","")
+        },
+        "labels" => {
+            if a.modal=="Labels" && label_query(a.input)==job.key {
+                a.choices=[]
+                for raw in elements(c,"results") { a.choices.push(Choice {label:field(std.json.Cursor.new(raw),"value")}) }
+            }
+        },
+        "created" => { a.modal="";a.message="Created ${field(c,"key")}";a.board_ready=false;a.backlog_ready=false;open_issue(mut a,field(c,"key")) },
+        "me" => {
+            if a.modal=="Identifying user" {
+                a.me=if a.api=="/rest/api/3" { field(c,"accountId") } else { field(c,"name") }
+                if a.me=="" { a.modal="Create";a.message="No Jira account id" } else { create_issue(mut a) }
+            }
+        },
+        _ => options_response(mut a,job,data),
+    }
+    restore_cursor(mut a)
+}
+priv fn complete(mut a: App, id: u64, data: str) needs { Host } {
+    for j in 0..a.jobs.len() {
+        if a.jobs[j].id!=id { continue }
+        let .Some(job)=a.jobs.try_remove(j) else { return }
+        if job.generation!=a.generation && job.op!="saved" && job.op!="created" && job.op!="transition" && job.op!="moved" { return }
+        if (try receive(mut a,job,data,Host.status())) is .Err(_) { a.message="Unexpected Jira response: ${job.op}" }
+        if job.op!="prefetch" { a.dirty=true }
+        if job.op=="mrs" || job.op=="board" || job.op=="tree" { a.mr_scan=0 }
+        return
+    }
+}
+priv fn label_query(s: str) -> str {
+    let parts=s.split(",")
+    lower(parts[parts.len()-1].trim())
+}
+priv fn idle(mut a: App) needs { Host } {
+    if a.deadline!=0 {
+        let seconds=(sub(a.deadline,a.now)+999)/1000
+        if seconds!=a.seconds { a.seconds=seconds;a.dirty=true }
+        if seconds==0 { a.deadline=0 }
+    }
+    if a.demo { return }
+    if a.modal=="Search" || a.modal=="Parent" || a.modal=="Link issue" {
+        if a.last_search!=a.input && (a.input.trim()=="" || a.now>=a.last_input+150) { search_issues(mut a,true) }
+        return
+    }
+    if a.now<a.last_input+180 { return }
+    if a.modal=="Labels" {
+        let term=label_query(a.input)
+        if term!="" && a.last_search!=term {
+            let url="${a.api}/jql/autocompletedata/suggestions?fieldName=labels&fieldValue=${escape(term)}"
+            get(mut a,"labels",term,url)
+            a.last_search=term
+        }
+        return
+    }
+    if a.modal!="" || a.now<a.last_input+350 || a.session.current.key!="" || a.now<a.mr_scan { return }
+    let key=focus(a)
+    let focused=locate(a,key)
+    if focused<a.issues.len() && (!a.issues[focused].details || a.issues[focused].loaded_at+30000<=a.now) && (key!=a.prefetched || a.prefetch_at+30000<=a.now) {
+        a.prefetched=key.clone();a.prefetch_at=a.now;a.preview=""
+        let url=issue_path(a,key)
+        get(mut a,"prefetch",key,url)
+    }
+    a.mr_scan=a.now+30000
+    if a.session.current.tab==2 { return }
+    let p=a.session.current.clone()
+    let n=if p.tab==1 { a.columns.len() } else { 1 }
+    let count: u64=0
+    for job in a.jobs { if job.op=="mrs" { count+=1 } }
+    if count>=3 { return }
+    for col in 0..n {
+        let page=p.clone();page.col=col
+        let visible:Vec<u64> = []
+        if p.tab==3 {
+            let rows=grid(a,page)
+            let cap=a.height-6
+            let start=std.num.min(sub(rows.len(),cap),sub(p.row,cap/2))
+            for i in start..std.num.min(rows.len(),start+cap) { visible.push(rows[i].idx) }
+        } else {
+            if p.col!=col { page.row=0 }
+            let cards_in_view=layout(a,page)
+            for i in cards_in_view.window.first..cards_in_view.window.end { visible.push(cards_in_view.items[i].idx) }
+        }
+        for idx in visible {
+            if a.issues[idx].checked!=0 && a.issues[idx].checked+300000>a.now { continue }
+            a.issues[idx].checked=a.now
+            let k=a.issues[idx].key.clone()
+            let path="${api_path(a,k)}/remotelink"
+            get(mut a,"mrs",k,path)
+            count+=1
+            if count>=3 { return }
+        }
+    }
+}

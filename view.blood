@@ -1,0 +1,207 @@
+namespace bloody_jira
+
+// Every selectable row carries its issue index; indentation and folding never change identity.
+struct Row { idx: u64, prefix: str = "", group: str = "", counts: Vec<u64> = [], id: str = "", branch: bool = false, parent: str = "" }
+priv fn lane(i: Issue) -> u64 {
+    let s = lower(i.status)
+    if i.category == "done" || s == "done" || s == "closed" || s == "released" || s=="resolved" { return 4 }
+    if i.flag || s.contains("blocked") || s.contains("impediment") { return 2 }
+    if s.contains("review") { return 3 }
+    if i.category == "new" || s == "to do" || s == "todo" || s == "backlog" || s=="open" { return 0 }
+    1
+}
+priv fn branch_rows(a: App, root: str, idx: u64, parent: str, prefix: str, indent: str, mut rows: Vec<Row>, mut seen: Vec<str>, mut counts: Vec<u64>) {
+    let key = a.issues[idx].key.clone()
+    if seen.contains(key) { return }
+    seen.push(key.clone())
+    let id = if parent=="" { root.clone() } else { "$root/$key" }
+    let kids: Vec<u64> = []
+    if a.demo {
+        for i in ordered(a) { if a.issues[i].parent==key { kids.push(i) } }
+    } else {
+        for k in a.tree_order {
+            let i=locate(a,k)
+            if i<a.issues.len() && a.issues[i].parent==key { kids.push(i) }
+        }
+    }
+    let n = rows.len()
+    let state = lane(a.issues[idx])
+    if parent != "" { counts[state] += 1 }
+    rows.push(Row { idx, id: id.clone(), prefix: prefix.clone(), branch: kids.len() > 0, parent: parent.clone() })
+    for j in 0..kids.len() {
+        let last = j + 1 == kids.len()
+        let line = if last { "$indent└─ " } else { "$indent├─ " }
+        let pad = if last { "$indent   " } else { "$indent│  " }
+        branch_rows(a,root,kids[j],id,line,pad,mut rows,mut seen,mut counts)
+    }
+    if a.blocked && state != 2 && rows.len() == n + 1 { rows.truncate(n) }
+    if !a.blocked && a.session.folds.contains(id) { rows.truncate(n + 1) }
+}
+priv fn grid(a: App, page: Page) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if page.tab == 3 {
+        for key in a.stars {
+            let idx = locate(a,key)
+            if idx == a.issues.len() { continue }
+            let n = rows.len()
+            let seen: Vec<str> = []
+            let counts: Vec<u64> = [0,0,0,0,0]
+            branch_rows(a,key,idx,"","★ ","",mut rows,mut seen,mut counts)
+            if rows.len() > n { rows[n].counts = counts }
+        }
+    } else if page.tab == 2 {
+        let order=ordered(a)
+        if !a.demo {
+            order=[]
+            // Lazy backlog loading flattens visible columns before hidden cards.
+            for col in 0..=a.columns.len() {
+                for idx in a.board_order {
+                    if std.num.min(a.issues[idx].column,a.columns.len())==col { order.push(idx) }
+                }
+            }
+            for idx in a.backlog_order { if !a.board_order.contains(idx) { order.push(idx) } }
+        }
+        for g in 0..a.sprints.len() {
+            let first = true
+            for i in order {
+                let item = a.issues[i]
+                if item.in_list && bound(item.sprint,a.sprints.len()) == g {
+                    rows.push(Row { idx: i, group: if first { a.sprints[g].name.clone() } else { "" } })
+                    first = false
+                }
+            }
+        }
+    } else {
+        let order=if a.demo || a.board_order.len()==0 { ordered(a) } else { a.board_order.clone() }
+        for i in order {
+            let item = a.issues[i]
+            if item.column == page.col && (page.filter == "" || person(item) == page.filter) { rows.push(Row { idx: i }) }
+        }
+    }
+    rows
+}
+priv fn focus(a: App) -> str {
+    let p = a.session.current
+    if p.key != "" { return p.key.clone() }
+    let rows = grid(a,p)
+    if rows.len() == 0 { return "" }
+    a.issues[rows[bound(p.row,rows.len())].idx].key.clone()
+}
+priv fn ordered(a:App) -> Vec<u64> {
+    let order:Vec<u64> = []
+    for j in 0..a.issues.len() { order.push(j) }
+    if a.demo {
+        for j in 0..a.issues.len() {
+            let rank=a.issues[j].rank
+            if rank<order.len() { order[rank]=j }
+        }
+    }
+    order
+}
+priv fn relations(a: App, issue: Issue) -> Vec<Link> {
+    let links:Vec<Link> = []
+    let groups:Vec<str> = []
+    let order:Vec<u64> = []
+    for k in issue.children {
+        let idx=locate(a,k)
+        if idx<a.issues.len() && !order.contains(idx) { order.push(idx) }
+    }
+    for idx in ordered(a) {
+        if a.issues[idx].parent==issue.key && !order.contains(idx) { order.push(idx) }
+    }
+    for n in order {
+        let item=a.issues[n]
+        if item.parent==issue.key && !groups.contains(item.kind) { groups.push(item.kind.clone()) }
+    }
+    for kind in groups {
+        for n in order {
+            let item=a.issues[n]
+            if item.parent==issue.key && item.kind==kind { links.push(Link {key:item.key.clone(),title:item.title.clone(),label:"child"}) }
+        }
+    }
+    groups=[]
+    for l in issue.links {
+        if groups.contains(l.label) { continue }
+        groups.push(l.label.clone())
+        for other in issue.links { if other.label==l.label { links.push(other.clone()) } }
+    }
+    let parent=locate(a,issue.parent)
+    if issue.parent!="" { links.push(Link { key:issue.parent.clone(),title:if parent<a.issues.len() { a.issues[parent].title.clone() } else { "" },label:"parent" }) }
+    links
+}
+priv fn clean(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c >= 32 && !(c >= 127 && c < 160) { std.text.push_char(mut out,c) } else { out.push(" ") } }
+    out
+}
+priv fn fit(s: str, w: u64) -> str {
+    if w == 0 { return "" }
+    let text = clean(s)
+    let n = std.text.char_count(text)
+    if n <= w { return "${text}${std.text.repeat(" ",w-n)}" }
+    let out = ""
+    let nout: u64=0
+    for c in text.chars() { if nout + 1 == w { break }; std.text.push_char(mut out,c); nout+=1 }
+    "$out…"
+}
+priv fn wrap(s: str, w: u64) -> Vec<str> {
+    let result: Vec<str> = []
+    for line in s.split("\n") {
+        let part = ""
+        for word in line.split(" ") {
+            if word=="" { continue }
+            if std.text.char_count(part) + 1 + std.text.char_count(word) > w && part != "" { result.push(part); part = "" }
+            if part != "" { part.push(" ") }
+            for c in word.chars() {
+                if std.text.char_count(part) >= w { result.push(part); part = "" }
+                std.text.push_char(mut part,c)
+            }
+        }
+        result.push(part)
+    }
+    result
+}
+priv fn matching(a: App) -> Vec<Choice> {
+    let items: Vec<Choice> = []
+    if a.modal=="Parent" && a.input.trim()=="" { items.push(Choice {label:"(no parent — clear parent)"}) }
+    if !a.demo && (a.modal=="Search" || a.modal=="Parent" || a.modal=="Link issue") {
+        if a.last_search!=a.input { return items }
+        for job in a.jobs {
+            if job.key==a.input && (job.op==a.modal || job.op=="issue-picker" && job.param==a.modal) { return items }
+        }
+        for c in a.choices { items.push(c.clone()) }
+        return items
+    }
+    let query=if a.modal=="Labels" { label_query(a.input) } else { lower(a.input) }
+    if a.modal=="Labels" {
+        if !a.edited { return items }
+        let seen: Vec<str> = []
+        let tokens=a.input.split(",")
+        for n in 0..tokens.len()-1 { seen.push(lower(tokens[n].trim())) }
+        for i in a.issues {
+            for s in i.labels.split(",") {
+                let label=s.trim()
+                if label!="" && lower(label).starts_with(query) && !seen.contains(lower(label)) && items.len()<7 {
+                    seen.push(lower(label));items.push(Choice {label})
+                }
+            }
+        }
+        for c in a.choices {
+            if lower(c.label).starts_with(query) && !seen.contains(lower(c.label)) && items.len()<7 { items.push(c.clone());seen.push(lower(c.label)) }
+        }
+        return items
+    }
+    for c in a.choices { if lower(c.label).contains(query) { items.push(c.clone()) } }
+    items
+}
+test "board, backlog, tree, details" {
+    let a = demo_app()
+    assert render(a).contains("SKY-101")
+    a.session.current.tab = 2
+    assert render(a).contains("Sprint 42")
+    a.session.current.tab = 3
+    a.stars.push("SKY-113")
+    assert render(a).contains("SKY-108")
+    a.session.current.key = "SKY-101"
+    assert render(a).contains("Acceptance")
+}

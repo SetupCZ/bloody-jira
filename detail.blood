@@ -1,0 +1,250 @@
+namespace bloody_jira
+
+priv fn focus_panel(mut a:App,n:u64) {
+    let p=a.session.current.clone()
+    if n==p.panel { return }
+    a.query=""
+    a.session.current.positions[p.panel]=p.pos
+    a.session.current.panel=n
+    a.session.current.pos=p.positions[n]
+}
+priv fn position(p:Page,n:u64) -> u64 { if p.panel==n { p.pos } else { p.positions[n] } }
+priv fn property_editor(pos:u64,mrs:u64) -> str {
+    if pos==0 { return "Status" }
+    match sub(pos,mrs) { 2=>"Priority",3=>"Assignee",4=>"Reporter",5=>"Points",7=>"Parent",8=>"Labels",_=>"" }
+}
+priv fn properties(i:Issue) -> Vec<str> {
+    let rows:Vec<str> = ["Status: ${i.status}"]
+    for m in i.mrs { rows.push("GitLab: ${m.id}!${m.label} · ${m.title}") }
+    for s in ["Type: ${i.kind}","Priority: ${fallback(i.priority)}","Assignee: ${person(i)}","Reporter: ${fallback(i.reporter)}","Story points: ${fallback(i.points)}","Sprint: ${fallback(i.sprint_name)}","Parent: ${fallback(i.parent)}","Labels: ${fallback(i.labels)}","Components: ${fallback(i.components)}","Fix versions: ${fallback(i.versions)}","Created: ${fallback(i.created)}","Updated: ${fallback(i.updated)}","Resolution: ${fallback(i.resolution)}"] { rows.push(s.clone()) }
+    rows
+}
+priv fn indicators(s:Slice,n:u64) -> str {
+    let t=if s.first>0 { " ↑${s.first}" } else { "" }
+    if s.end<n { t.push(" ↓${n-s.end}") };t
+}
+priv fn ancestors(a:App,i:Issue) -> Vec<str> {
+    let result:Vec<str> = []
+    let key=i.parent.clone()
+    while key!="" && !result.contains(key) && result.len()<20 {
+        result.push(key.clone())
+        let idx=locate(a,key)
+        if idx==a.issues.len() { break }
+        key=a.issues[idx].parent.clone()
+    }
+    let trail:Vec<str> = []
+    while result.len()>0 { trail.push(result.pop() ?? "") }
+    trail
+}
+priv fn crumb(a:App,i:Issue,p:Page) -> str {
+    let keys=ancestors(a,i)
+    if keys.len()==0 { return i.parent.clone() }
+    keys[bound(p.ancestor,keys.len())].clone()
+}
+struct Line { text:str,fg:str=TEXT,bold:bool=false,active:bool=false,summary_at:u64=99999 }
+priv fn heading(a:App,i:Issue,p:Page) -> Vec<Line> {
+    let keys=ancestors(a,i)
+    if keys.len()==0 { keys.push("Parent: —") }
+    if p.panel==0 && p.pos==0 { let k=bound(p.ancestor,keys.len());let name="[${keys[k]}]";keys[k]=name }
+    let trail="↑ ${std.text.join(keys," › ")}"
+    let summary_at=len(trail)+3
+    let parent=locate(a,i.parent)
+    if parent<a.issues.len() { trail.push(" · ${a.issues[parent].title}") }
+    let fields=[i.status.clone(),"Assignee: ${person(i)}","Reporter: ${fallback(i.reporter)}","Labels: ${fallback(i.labels)}"]
+    let meta=""
+    for j in 0..4 {
+        if j>0 { meta.push(" · ") }
+        if p.panel==0 && p.pos==j+2 { meta.push("▸ ") }
+        meta.push(fields[j]);if j==0 && i.mrs.len()>0 { meta.push(" · ${badge(i)}") }
+    }
+    if i.sprint_name!="" { meta.push(" · ${i.sprint_name}") }
+    let title="${if p.panel==0 && p.pos==1 { "▸ " } else { "" }}${i.key} · ${i.title}"
+    let out:Vec<Line> = []
+    let texts=[trail,title,meta]
+    for j in 0..3 {
+        let offset:u64=0
+        for s in wrap(texts[j],a.width-4) {
+            let active=p.panel==0 && (if j==0 { p.pos==0 && s.contains("[") } else { s.contains("▸") })
+            out.push(Line { text:s.clone(),fg:if j==1 { tone(i.kind) } else if active { WHITE } else { TEXT },bold:j==1,active,summary_at:if j==0 { sub(summary_at,offset) } else { 99999 } })
+            offset+=len(s)+1
+        }
+    }
+    out
+}
+struct Block { lines:Vec<Line> = [],group:bool=false,idx:u64=0 }
+struct Blocks { items:Vec<Block> = [],heights:Vec<u64> = [],total:u64=0,cursor:u64=0 }
+priv fn group_title(a:App,l:Link) -> str {
+    let idx=locate(a,l.key)
+    if l.label=="parent" { return "Parent" }
+    if l.label=="child" && idx<a.issues.len() { return "Children · ${a.issues[idx].kind}" }
+    "Relations · ${l.label}"
+}
+priv fn blocks(a:App,links:Vec<Link>,sel:u64) -> Blocks {
+    let b=Blocks {}
+    let last=""
+    let w=a.width-6
+    for n in 0..links.len() {
+        let l=links[n]
+        let idx=locate(a,l.key)
+        let i=if idx<a.issues.len() { a.issues[idx].clone() } else { Issue {} }
+        let title=group_title(a,l)
+        if title!=last {
+            let count:u64=1
+            while n+count<links.len() && group_title(a,links[n+count])==title { count+=1 }
+            let text=if title=="Parent" { title.clone() } else { "$title ($count)" }
+            b.items.push(Block {group:true,lines:[Line {text,fg:if l.label=="child" { tone(i.kind) } else { TEXT },bold:true}]})
+            b.heights.push(1);b.total+=1;last=title.clone()
+        }
+        if sel==n { b.cursor=b.items.len() }
+        let item=Block {idx:n}
+        let name=if l.title=="" { l.key.clone() } else { "${l.key} · ${l.title}" }
+        for text in wrap(name,w) { item.lines.push(Line {text:text.clone(),fg:tone(i.kind),bold:true}) }
+        let meta=if l.label=="parent" || l.label=="child" { "" } else { "${l.label} · " }
+        if i.status!="" { meta.push("${i.status} · ") }
+        for text in wrap("${meta}Assignee: ${person(i)}",w) { item.lines.push(Line {text:text.clone()}) }
+        let desc=wrap(if i.body=="" { "(no description)" } else { i.body.replace("\n"," ") },w)
+        for j in 0..std.num.min(desc.len(),3) { item.lines.push(Line { text:if j==2 && desc.len()>3 { "${desc[j]}…" } else { desc[j].clone() },fg:DIM }) }
+        item.lines.push(Line {text:""})
+        b.heights.push(item.lines.len());b.total+=item.lines.len();b.items.push(item)
+    }
+    b
+}
+priv fn description_lines(i:Issue,w:u64) -> Vec<str> {
+    let lines:Vec<str> = []
+    for row in rich_lines(i,w) { lines.push(row.text.clone()) }
+    lines
+}
+@derive(Copy)
+struct Dimensions { head:u64,desc:u64,rel:u64,props:u64 }
+priv fn detail_delta(a:App,p:Page,i:Issue,up:bool) -> u64 {
+    let d=sizes(a,p,i)
+    if p.panel==0 { return (d.head-2)/2 }
+    if p.panel==1 { return sub(d.desc,2)/2 }
+    if p.panel==3 { return (d.props-3)/2 }
+    let b=blocks(a,relations(a,i),p.pos)
+    let target=(d.rel-3)/2
+    let at=b.cursor
+    let distance:u64=0
+    let best:u64=1000000
+    let steps:u64=0
+    while (up && at>0) || (!up && at+1<b.items.len()) {
+        if up { at-=1 }
+        distance+=b.heights[at]
+        if !up { at+=1 }
+        if b.items[at].group { continue }
+        let gap=sub(distance,target)+sub(target,distance)
+        if gap>=best { break }
+        best=gap;steps+=1
+        if distance>=target { break }
+    }
+    steps
+}
+priv fn dimensions(a:App,p:Page,heading_size:u64,relations_size:u64,n:u64) -> Dimensions {
+    let head=std.num.min(heading_size+2,std.num.max((a.height-3)*3/10,5))
+    let rest=a.height-3-head
+    let props=if p.panel==3 { std.num.max(4,std.num.min(n+3,rest/2)) } else { std.num.clamp((rest*14+50)/100,4,7) }
+    let share:u64=if p.panel==2 { 60 } else { 26 }
+    let rel=std.num.max(4,std.num.min(std.num.min(relations_size+3,(rest*share+50)/100),sub(rest,props+4)))
+    Dimensions {head,props,rel,desc:sub(rest,props+rel)}
+}
+priv fn sizes(a:App,p:Page,i:Issue) -> Dimensions {
+    dimensions(a,p,heading(a,i,p).len(),blocks(a,relations(a,i),0).total,14+i.mrs.len())
+}
+priv fn fill_for(p:Page,n:u64) -> str { if p.panel==n { ALT } else { PANEL } }
+priv fn detail(a:App,mut f:str) {
+    let p=a.session.current
+    let idx=locate(a,p.key)
+    let w=a.width-4
+    if idx>=a.issues.len() { panel(mut f,2,1,a.width,3,false,PANEL);put(mut f,3,3,"Loading ${p.key}…",TEXT,PANEL,false);return }
+    let i=a.issues[idx]
+    let head=heading(a,i,p)
+    let links=relations(a,i)
+    let b=blocks(a,links,position(p,2))
+    let props=properties(i)
+    let d=dimensions(a,p,head.len(),b.total,props.len())
+    panel(mut f,2,1,a.width,d.head,p.panel==0,fill_for(p,0))
+    let from:u64=0
+    for j in 0..head.len() { if head[j].active { from=sub(j+3,d.head) } }
+    for j in 0..d.head-2 {
+        let row=head[from+j]
+        let bg=if row.active { FAINT } else { fill_for(p,0) }
+        put(mut f,j+3,3,fit(row.text,w),row.fg,bg,row.bold)
+        if !row.bold {
+            for k in ancestors(a,i) {
+                let other=locate(a,k)
+                if other==a.issues.len() { continue }
+                if (try row.text.find(k)) is .Ok(pos) { put(mut f,j+3,3+len(row.text[0..pos]),k,tone(a.issues[other].kind),bg,false) }
+                if k==i.parent && row.summary_at<len(row.text) {
+                    let suffix=""
+                    let col:u64=0
+                    for c in row.text.chars() { if col>=row.summary_at { std.text.push_char(mut suffix,c) };col+=1 }
+                    put(mut f,j+3,3+row.summary_at,suffix,tone(a.issues[other].kind),bg,false)
+                }
+            }
+            let mr=badge(i)
+            if mr!="" { if (try row.text.find(mr)) is .Ok(pos) { put(mut f,j+3,3+len(row.text[0..pos]),mr,ORANGE,bg,true) } }
+        }
+    }
+    let y=2+d.head
+    panel(mut f,y,1,a.width,d.desc,p.panel==1,fill_for(p,1))
+    let lines=rich_lines(i,w)
+    let height=sub(d.desc,2)
+    if lines.len()+1>height { lines=rich_lines(i,w-1) }
+    let top=std.num.min(position(p,1),sub(lines.len()+1,height))
+    for j in 0..std.num.min(height,sub(lines.len(),top)) {
+        draw_rich(mut f,lines[top+j],y+1+j,fill_for(p,1))
+    }
+    if lines.len()+1>height && height>0 {
+        let total=lines.len()+1
+        let size=std.num.max(1,2*height*height/total)
+        let start=top*(2*height-size)/(total-height)
+        for j in 0..height {
+            let upper=j*2>=start && j*2<start+size
+            let lower_half=j*2+1>=start && j*2+1<start+size
+            let pixel=if upper && lower_half { "█" } else if upper { "▀" } else if lower_half { "▄" } else { " " }
+            put(mut f,y+1+j,a.width-1,pixel,"154;158;163","37;37;39",false)
+        }
+    }
+    y+=d.desc
+    let bg=fill_for(p,2)
+    panel(mut f,y,1,a.width,d.rel,p.panel==2,bg)
+    let sl=pack(b.heights,b.cursor,d.rel-3)
+    let hint=if p.panel==2 { "j/k select · Enter open · n add · e/x edit/remove" } else { "j/k select in this panel" }
+    put(mut f,y+1,3,"Relations",BLUE,bg,true)
+    put(mut f,y+1,12,clip(" ${links.len()}${indicators(sl,b.items.len())}  ·  $hint",w-9),DIM,bg,false)
+    if links.len()==0 { put(mut f,y+2,3,"No relations",DIM,bg,false) }
+    let r=y+2
+    for n in sl.first..sl.end {
+        let block=b.items[n]
+        let active=p.panel==2 && !block.group && n==b.cursor
+        let color=if active { SEL } else if block.group { ALT } else { bg }
+        let total=block.lines.len()
+        let visible=std.num.min(total,d.rel-3)
+        for j in 0..block.lines.len() {
+            if r>=y+d.rel-1 { break }
+            // OpenTUI rounds each child's start/end separately when a block shrinks.
+            if (j*visible+total/2)/total==((j+1)*visible+total/2)/total { continue }
+            let line=block.lines[j]
+            let prefix=if block.group { "" } else if active && j==0 { "▸ " } else { "  " }
+            let fg=if !active || line.bold { line.fg.clone() } else if line.fg==DIM { TEXT } else { WHITE }
+            put(mut f,r,3,fit("$prefix${line.text}",w),fg,color,line.bold);r+=1
+        }
+    }
+    y+=d.rel
+    let fill=fill_for(p,3)
+    panel(mut f,y,1,a.width,d.props,p.panel==3,fill)
+    let cap=d.props-3
+    let at=bound(position(p,3),props.len())
+    let first=std.num.min(sub(at,cap/2),sub(props.len(),cap))
+    let end=std.num.min(first+cap,props.len())
+    put(mut f,y+1,3,"Properties",BLUE,fill,true)
+    let count=if !a.demo && i.checked!=0 { "  ·  GitLab MRs: ${i.mrs.len()}" } else { "" }
+    let arrows=indicators(Slice {first,end},props.len())
+    put(mut f,y+1,13,clip("${if arrows=="" { " " } else { arrows }}$count",w-10),DIM,fill,false)
+    for n in first..end {
+        let active=p.panel==3 && at==n
+        let fg=if active { WHITE } else if n>0 && n<=i.mrs.len() { CYAN } else if property_editor(n,i.mrs.len())!="" { TEXT } else { DIM }
+        let text=if active { "▸ ${props[n]}" } else { props[n].clone() }
+        put(mut f,y+2+n-first,3,fit(text,w),fg,if active { SEL } else { fill },active)
+    }
+}

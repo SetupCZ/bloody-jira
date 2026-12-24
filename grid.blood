@@ -1,0 +1,200 @@
+namespace bloody_jira
+
+@derive(Copy)
+struct Slice { first:u64=0,end:u64=0 }
+priv fn pack(heights:Vec<u64>,cursor:u64,capacity:u64) -> Slice {
+    if heights.len()==0 { return Slice {} }
+    let at=bound(cursor,heights.len())
+    let left=sub(capacity,heights[at])
+    let s=Slice {first:at,end:at+1}
+    let below=true
+    while left>0 {
+        let old=left
+        for down in [below,!below] {
+            if down && s.end<heights.len() && heights[s.end]<=left { left-=heights[s.end];s.end+=1 }
+            if !down && s.first>0 && heights[s.first-1]<=left { s.first-=1;left-=heights[s.first] }
+        }
+        if left==old { break }
+        below=!below
+    }
+    s
+}
+priv fn badge(i:Issue) -> str {
+    if i.mrs.len()==0 { return "" }
+    "MR !${i.mrs[0].label}${if i.mrs.len()>1 { " +${i.mrs.len()-1}" } else { "" }}"
+}
+priv fn meta_lines(i:Issue,w:u64,backlog:bool) -> Vec<str> {
+    if backlog {
+        let text="${i.status} · ${person(i)}"
+        for v in [i.priority.clone(),i.kind.clone()] { if v!="" { text.push(" · $v") } }
+        if i.points!="" { text.push(" · ${i.points}p") }
+        if i.parent!="" { text.push(" · ↳ ${i.parent}") }
+        if i.labels!="" {
+            let tags=i.labels.split(", ")
+            text.push(" · #${tags[0]}")
+            if tags.len()>1 { text.push(" #${tags[1]}") }
+            if tags.len()>2 { text.push(" +${tags.len()-2}") }
+        }
+        return wrap(text,w)
+    }
+    let rows=wrap(person(i),w)
+    for value in [i.parent.clone(),badge(i)] {
+        if value=="" { continue }
+        let at=rows.len()-1
+        if len(rows[at])+3+len(value)<=w { rows[at].push(" · $value") } else { rows.push(clip(value,w)) }
+    }
+    rows
+}
+struct Card { idx:u64,group:str="",head:Vec<str> = [],meta:Vec<str> = [],selected:bool=false }
+struct Layout { items:Vec<Card> = [],heights:Vec<u64> = [],cursor:u64=0,window:Slice=Slice {},capacity:u64=0 }
+priv fn layout(a:App,p:Page) -> Layout {
+    let backlog=p.tab==2
+    let n=std.num.max(a.columns.len(),1)
+    let w=if backlog { a.width-4 } else { sub(std.num.max(sub(a.width+1,n)/n,14),4) }
+    let rows=grid(a,p)
+    let result=Layout {capacity:if backlog { a.height-5 } else { a.height-6 }}
+    for j in 0..rows.len() {
+        let r=rows[j]
+        if r.group!="" {
+            let count:u64=1
+            while j+count<rows.len() && rows[j+count].group=="" { count+=1 }
+            result.items.push(Card {idx:r.idx,group:"${r.group} $count"})
+            result.heights.push(1)
+        }
+        if j==bound(p.row,rows.len()) { result.cursor=result.items.len() }
+        let i=a.issues[r.idx]
+        let heading=wrap(i.title,w)
+        let info=meta_lines(i,w,backlog)
+        result.heights.push(heading.len()+info.len()+2)
+        result.items.push(Card {idx:r.idx,head:heading,meta:info,selected:a.selected.contains(i.key)})
+    }
+    let budget=result.capacity
+    for _ in 0..4 {
+        let s=pack(result.heights,result.cursor,budget)
+        result.window=s
+        let next=result.capacity-(if s.first>0 { 1u64 } else { 0u64 })-(if s.end<result.items.len() { 1u64 } else { 0u64 })
+        if next==budget { break }
+        budget=next
+    }
+    result
+}
+priv fn page_delta(a:App,up:bool) -> u64 {
+    let p=a.session.current
+    if p.tab==3 { return (a.height-6)/2 }
+    let l=layout(a,p)
+    let target=l.capacity/2
+    let distance:u64=0
+    let delta:u64=0
+    let at=l.cursor
+    let best:u64=1000000
+    while (up && at>0) || (!up && at+1<l.items.len()) {
+        if up { at-=1 }
+        distance+=l.heights[at]
+        if !up { at+=1 }
+        if l.items[at].group!="" { continue }
+        let gap=sub(distance,target)+sub(target,distance)
+        if gap>=best { break }
+        best=gap;delta+=1
+        if distance>=target { break }
+    }
+    delta
+}
+priv fn cards(a:App,mut f:str) {
+    let p=a.session.current
+    let backlog=p.tab==2
+    let n=if backlog { 1 } else { a.columns.len() }
+    if n==0 { put(mut f,2,1,"Loading board…",DIM,BG,false);return }
+    let budget=sub(a.width+1,n)
+    for col in 0..n {
+        let start=(budget*col+n/2)/n
+        let x=start+col+1
+        let width=(budget*(col+1)+n/2)/n-start
+        if width<5 { continue }
+        let inner=width-4
+        let active=backlog || p.col==col
+        let bg=if active && !backlog { ALT } else { PANEL }
+        panel(mut f,2,x,width,a.height-3,active,bg)
+        let page=p.clone();page.col=col
+        if !active { page.row=0 }
+        let l=layout(a,page)
+        let y:u64=3
+        if !backlog {
+            let label=clip(a.columns[col].name,std.num.max(sub(budget/n,9),5))
+            put(mut f,y,x+2,clip(label,inner),if active { BLUE } else { TEXT },bg,true)
+            put(mut f,y,x+2+len(label),clip(" ${l.items.len()}",sub(inner,len(label))),DIM,bg,false)
+            y+=1
+        }
+        let s=l.window
+        if l.items.len()==0 { put(mut f,y,x+2,clip(if backlog { "No issues in backlog" } else { "No issues" },inner),DIM,bg,false) }
+        if s.first>0 { put(mut f,y,x+2,clip("↑ ${s.first} more",inner),DIM,bg,false);y+=1 }
+        for j in s.first..s.end {
+            if y>=a.height-2 { break }
+            let c=l.items[j]
+            let i=a.issues[c.idx]
+            if c.group!="" {
+                let color=if i.sprint+1>=a.sprints.len() { YELLOW } else if a.sprints[i.sprint].active { GREEN } else { CYAN }
+                put(mut f,y,x+2,fit(c.group,inner),color,ALT,true);y+=1;continue
+            }
+            let cursor=active && j==l.cursor
+            let fill=if cursor { SEL } else { bg }
+            let color=if !backlog { tone(i.kind) } else if c.selected { GREEN } else if cursor { WHITE } else { CYAN }
+            let key=if c.selected { "● ${i.key}" } else { i.key.clone() }
+            put(mut f,y,x+2,fit(key,inner),color,fill,true);y+=1
+            for line in c.head {
+                if y>=a.height-2 { break }
+                put(mut f,y,x+2,fit(line,inner),if !backlog { color } else if cursor { WHITE } else { TEXT },fill,!backlog);y+=1
+            }
+            for line in c.meta {
+                if y>=a.height-2 { break }
+                let fg=if backlog { if cursor { TEXT } else { DIM } } else if cursor { WHITE } else { TEXT }
+                put(mut f,y,x+2,fit(line,inner),fg,fill,false)
+                let mr=badge(i)
+                if !backlog && mr!="" && line.ends_with(mr) { put(mut f,y,x+2+sub(len(line),len(mr)),mr,ORANGE,fill,true) }
+                y+=1
+            }
+            if cursor && y<a.height-2 { put(mut f,y,x+2,std.text.repeat(" ",inner),TEXT,fill,false) }
+            y+=1
+        }
+        if s.end<l.items.len() && y<a.height-2 { put(mut f,y,x+2,clip("↓ ${l.items.len()-s.end} more",inner),DIM,bg,false) }
+    }
+}
+priv fn favorites(a:App,mut f:str) {
+    let p=a.session.current
+    let rows=grid(a,p)
+    let at=bound(p.row,rows.len())
+    let w=a.width
+    let size=a.height-6
+    let start=std.num.min(sub(rows.len(),size),sub(at,size/2))
+    let cell:u64=if w>=112 { 10 } else if w>=86 { 8 } else { 3 }
+    let user:u64=if w>=112 { 19 } else if w>=72 { 13 } else { 0 }
+    let title=w-2-user-cell*5
+    let labels=["To Do","Active","Blocked","Review","Done"]
+    let icons=["○","▶","!","◆","✓"]
+    let colors=[TEXT,YELLOW,RED,CYAN,GREEN]
+    panel(mut f,2,1,w,a.height-3,true,PANEL)
+    if rows.len()==0 {
+        let note=if a.stars.len()==0 { "No favorites yet · Press f on an issue to add it here" } else if a.blocked { "No blocked issues · b show all" } else { "Loading favorites…" }
+        put(mut f,3,3,clip(note,w-3),TEXT,PANEL,false);return
+    }
+    let info="${if a.blocked { "Blocked · " } else { "" }}Issue tree ${at+1}/${rows.len()}"
+    put(mut f,3,3,clip(info,title-1),TEXT,PANEL,false)
+    put(mut f,3,2+title,clip("Assignee",user),TEXT,PANEL,false)
+    for k in 0..5 { put(mut f,3,2+title+user+k*cell,if cell==3 { icons[k] } else { labels[k] },colors[k],PANEL,false) }
+    for j in start..std.num.min(start+size,rows.len()) {
+        let r=rows[j];let i=a.issues[r.idx];let y=j-start+4
+        let bg=if j==at { SEL } else if r.parent=="" { FAINT } else if (j-start)%2==1 { PANEL } else { ALT }
+        let lead=" ${r.prefix}${if !r.branch { "" } else if a.session.folds.contains(r.id) && !a.blocked { "▸ " } else { "▾ " }}"
+        let state=if r.branch && r.parent=="" { "  ● ${clip(i.status,std.num.clamp(sub(title,len(i.key)+14),1,18))}" } else { "" }
+        let mr=if i.mrs.len()>0 && title>48 { " MR !${i.mrs[0].label}" } else { "" }
+        let label=clip("${i.key} · ${i.title}",sub(title,len(lead)+len(state)+len(mr)+1))
+        put(mut f,y,2,fit(lead,title),if r.parent=="" { YELLOW } else { DIM },bg,true)
+        let x=2+len(lead)
+        put(mut f,y,x,label,if j==at { WHITE } else { tone(i.kind) },bg,true);x+=len(label)
+        put(mut f,y,x,mr,ORANGE,bg,true);put(mut f,y,x+len(mr),state,colors[lane(i)],bg,true)
+        if user>0 { put(mut f,y,2+title,fit(clip(fallback(i.user),user-1),user),TEXT,bg,false) }
+        for k in 0..5 {
+            let v=if r.counts.len()>0 && r.branch { if r.counts[k]==0 { "·" } else { "${r.counts[k]}" } } else if lane(i)!=k { "" } else if cell==3 { icons[k].clone() } else if cell==8 { labels[k].clone() } else { "${icons[k]} ${labels[k]}" }
+            put(mut f,y,2+title+user+k*cell,fit(v,cell),if v=="·" { DIM } else { colors[k] },bg,true)
+        }
+    }
+}

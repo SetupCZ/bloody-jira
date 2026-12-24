@@ -1,0 +1,9 @@
+Package {
+    name: "bloody-jira"
+    version: "0.3.1"
+    entry: "bloody_jira.main"
+    ffi: Ffi {
+        symbols: ["lj_*"]
+        common: Link { c_sources: ["host.c"], libs: ["curl"] }
+    }
+}

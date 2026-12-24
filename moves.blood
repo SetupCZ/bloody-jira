@@ -1,0 +1,101 @@
+namespace bloody_jira
+
+priv fn apply_change(mut a: App, change: Change, target: str) needs { Host } {
+    let idx=locate(a,change.key)
+    if idx>=a.issues.len() { return }
+    let key=change.key.clone()
+    if a.demo {
+        let n=std.num.parse_u64(target) ?? 9999
+        if change.sprint && n<a.sprints.len() {
+            a.issues[idx].sprint=n
+            a.issues[idx].sprint_name=if n+1==a.sprints.len() { "" } else { a.sprints[n].name.clone() }
+        }
+        else if n<a.columns.len() { a.issues[idx].column=n; a.issues[idx].status=a.columns[n].name.clone();touch_demo(mut a.issues[idx]) }
+        return
+    }
+    let dest=Job { op:if change.sprint { "moved" } else { "transition" },key:key.clone(),param:target.clone() }
+    if change.sprint {
+        let path=if target=="" { "/rest/agile/1.0/backlog/issue" } else { "/rest/agile/1.0/sprint/${escape(target)}/issue" }
+        request(mut a,dest,path,"POST","{\"issues\":[${quote(key)}]}")
+    } else {
+        let path="${api_path(a,key)}/transitions"
+        request(mut a,dest,path,"GET","")
+    }
+}
+priv fn move_selected(mut a: App, command: str, target: str) needs { Host } {
+    for job in a.jobs { if job.op=="transition" || job.op=="moved" { a.message="Wait for the current move"; return } }
+    let changes: Vec<Change> = []
+    if command=="undo" { changes=a.undo.pop() ?? [] }
+    else if command=="redo" { changes=a.redo.pop() ?? [] }
+    else {
+        let keys=a.selected.clone()
+        if keys.len()==0 { keys.push(focus(a)) }
+        let dest=std.num.parse_u64(target) ?? 9999
+        let sprint=a.session.current.tab==2
+        for key in keys {
+            let idx=locate(a,key)
+            if idx>=a.issues.len() { continue }
+            let i=a.issues[idx]
+            let current=if sprint { bound(i.sprint,a.sprints.len()) } else { i.column }
+            if dest==current { continue }
+            let before=if a.demo { "$current" } else if sprint { a.sprints[current].id.clone() } else { i.status_id.clone() }
+            let after=if a.demo { target.clone() } else if sprint { a.sprints[dest].id.clone() } else { std.text.join(a.columns[dest].ids,",") }
+            changes.push(Change {key:key.clone(),before,after,sprint})
+        }
+        if changes.len()>0 { a.redo=[] }
+    }
+    if changes.len()==0 { a.message=if command=="move" { "No issues to move" } else { "Nothing to $command" };return }
+    a.destination=""
+    if command=="move" {
+        let dest=std.num.parse_u64(target) ?? 0
+        a.destination=if changes[0].sprint { a.sprints[dest].name.clone() } else { a.columns[dest].name.clone() }
+    }
+    a.message="Moving ${changes.len()} issues…"
+    for change in changes {
+        let to=if command=="undo" { change.before.clone() } else { change.after.clone() }
+        apply_change(mut a,change,to)
+    }
+    a.selected=[]
+    if a.demo {
+        move_message(mut a,command,changes.len())
+        if command=="undo" { a.redo.push(changes) } else { a.undo.push(changes) }
+    } else { a.pending=changes; a.move_mode=command.clone();a.failures=[] }
+}
+priv fn move_message(mut a:App,command:str,n:u64) {
+    let label=if command=="undo" { "Undid move of" } else if command=="redo" { "Redid move of" } else { "Moved" }
+    let suffix=if a.destination!="" { " → ${a.destination}" } else { "" }
+    a.message="$label $n issue${if n==1 { "" } else { "s" }}$suffix"
+    a.message_until=a.now+4500
+}
+priv fn finish_change(mut a: App, key: str, ok: bool) needs { Host } {
+    if !ok { a.failures.push(key.clone()) }
+    for job in a.jobs { if job.op=="transition" || job.op=="moved" { return } }
+    let success: Vec<Change> = []
+    let retry: Vec<Change> = []
+    for change in a.pending {
+        if a.failures.contains(change.key) { retry.push(change.clone()) } else { success.push(change.clone()) }
+    }
+    let mode=a.move_mode.clone()
+    move_message(mut a,mode,success.len())
+    if retry.len()>0 {
+        a.message.push(" · failed: ${std.text.join(a.failures,", ")}")
+        if a.move_mode=="undo" { a.undo.push(retry) } else if a.move_mode=="redo" { a.redo.push(retry) }
+    }
+    if success.len()>0 {
+        if a.move_mode=="undo" { a.redo.push(success) } else { a.undo.push(success) }
+        refresh(mut a)
+    }
+    a.pending=[]
+}
+priv fn transition(mut a: App, job: Job, c: std.json.Cursor) needs { Host } {
+    for data in elements(c,"transitions") {
+        let t=std.json.Cursor.new(data)
+        let dest=nested(t,"to","id")
+        if dest!="" && job.param.split(",").contains(dest) {
+            let url="${api_path(a,job.key)}/transitions"
+            request(mut a,Job { op:"moved",key:job.key.clone() },url,"POST","{\"transition\":{\"id\":${quote(field(t,"id"))}}}")
+            return
+        }
+    }
+    finish_change(mut a,job.key,false)
+}
