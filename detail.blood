@@ -41,7 +41,7 @@ priv fn crumb(a:App,i:Issue,p:Page) -> str {
     if keys.len()==0 { return i.parent.clone() }
     keys[bound(p.ancestor,keys.len())].clone()
 }
-struct Line { text:str,fg:str=TEXT,bold:bool=false,active:bool=false,summary_at:u64=99999 }
+struct Line { text:str,fg:u32=TEXT,bold:bool=false,active:bool=false,summary_at:u64=99999 }
 priv fn heading(a:App,i:Issue,p:Page) -> Vec<Line> {
     let keys=ancestors(a,i)
     if keys.len()==0 { keys.push("Parent: —") }
@@ -150,8 +150,8 @@ priv fn dimensions(a:App,p:Page,heading_size:u64,relations_size:u64,n:u64) -> Di
 priv fn sizes(a:App,p:Page,i:Issue) -> Dimensions {
     dimensions(a,p,heading(a,i,p).len(),blocks(a,relations(a,i),0).total,14+i.mrs.len())
 }
-priv fn fill_for(p:Page,n:u64) -> str { if p.panel==n { ALT } else { PANEL } }
-priv fn detail(a:App,mut f:str) {
+priv fn fill_for(p:Page,n:u64) -> u32 { if p.panel==n { ALT } else { PANEL } }
+priv fn detail(a:App,mut f:terminal.Grid) {
     let p=a.session.current
     let idx=locate(a,p.key)
     let w=a.width-4
@@ -202,7 +202,7 @@ priv fn detail(a:App,mut f:str) {
             let upper=j*2>=start && j*2<start+size
             let lower_half=j*2+1>=start && j*2+1<start+size
             let pixel=if upper && lower_half { "█" } else if upper { "▀" } else if lower_half { "▄" } else { " " }
-            put(mut f,y+1+j,a.width-1,pixel,"154;158;163","37;37;39",false)
+            put(mut f,y+1+j,a.width-1,pixel,0x9a9ea3,0x252527,false)
         }
     }
     y+=d.desc
@@ -226,7 +226,7 @@ priv fn detail(a:App,mut f:str) {
             if (j*visible+total/2)/total==((j+1)*visible+total/2)/total { continue }
             let line=block.lines[j]
             let prefix=if block.group { "" } else if active && j==0 { "▸ " } else { "  " }
-            let fg=if !active || line.bold { line.fg.clone() } else if line.fg==DIM { TEXT } else { WHITE }
+            let fg=if !active || line.bold { line.fg } else if line.fg==DIM { TEXT } else { WHITE }
             put(mut f,r,3,fit("$prefix${line.text}",w),fg,color,line.bold);r+=1
         }
     }

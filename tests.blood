@@ -33,7 +33,16 @@ test "creation follows the hierarchy and search returns to its origin" {
         let before=focus(a)
         handle(mut a,"/")
         handle(mut a,"docs")
-        assert render(a).contains("${style(BG,YELLOW,true)}Docs")
+        let rt=display(a)
+        paint(a,mut rt)
+        let marked=false
+        for y in 1..a.height-2 {
+            let line=rt.capture_row(y)
+            if (try line.find("Docs")) is .Ok(pos) {
+                if terminal.cell_style(rt.grid,len(line[0..pos]),y)==style(BG,YELLOW,true) { marked=true }
+            }
+        }
+        assert marked
         handle(mut a,"\x1b")
         assert focus(a)==before
     }
@@ -132,13 +141,52 @@ test "batch move undo and redo restore both issue identities" {
     }
 }
 
-test "a PTY read can contain arrows, typing and a submit" {
-    let keys=keystrokes("\x1b[B\x1b[Cč\r")
+test "terminal decoder keeps split sequences, UTF-8 and command modifiers" {
+    let rt=display(demo_app())
+    assert keystrokes(mut rt,"\x1b[",1).len()==0
+    let keys=keystrokes(mut rt,"B\x1b[Cč\r",2)
     assert keys.len()==4
     assert keys[0]=="\x1b[B" && keys[1]=="\x1b[C" && keys[2]=="č" && keys[3]=="\r"
+    assert keystrokes(mut rt,[0xc4u8],3).len()==0
+    assert keystrokes(mut rt,[0x8du8],4)[0]=="č"
+    let chords=keystrokes(mut rt,"\x1b[107;9u\x0b\x1b[Z\x13\x03",5)
+    assert chords.len()==5
+    assert chords[0]=="\x0b" && chords[1]=="\x0b" && chords[2]=="\x1b[Z"
+    assert chords[3]=="\x13" && chords[4]=="\x03"
+    assert keystrokes(mut rt,"\x1b",6).len()==0
+    assert keystrokes(mut rt,"",rt.keys.wait_deadline(0))[0]=="\x1b"
     let caret:u64=3
     assert changed("ačb","\x7f",mut caret)=="ab"
     assert caret==1
+}
+
+test "retained canvas skips identical frames and recovers after external editor and resize" {
+    let a=demo_app()
+    let rt=display(a)
+    paint(a,mut rt)
+    let initial=rt.commit()
+    assert initial>0
+    paint(a,mut rt)
+    assert rt.commit()==0
+    a.message="Saved"
+    paint(a,mut rt)
+    let delta=rt.commit()
+    assert delta>0 && delta<initial
+    terminal.redraw(mut rt.grid,mut rt.enc)
+    paint(a,mut rt)
+    assert rt.commit()>delta
+    a.width=80;a.height=24
+    rt.resize(80,24)
+    paint(a,mut rt)
+    assert rt.capture_row(22).contains("Saved")
+}
+
+test "wrap rich text by cell width without splitting UTF-8 or losing emphasis" {
+    let lines:Vec<Rich> = []
+    split_rich(mut lines,markup("**界界界**"),4)
+    assert lines.len()==2 && lines[0].text=="界界" && lines[1].text=="界"
+    assert lines[1].spans[0].attrs==terminal.ATTR_BOLD.bits
+    assert len(fit("界界界",4))==4
 }
 
 test "render Jira headings, strong text and UTC property dates" {
@@ -146,7 +194,7 @@ test "render Jira headings, strong text and UTC property dates" {
     let issue=Issue {details:true,markdown:adf_text(raw,0,true)}
     let rows=rich_lines(issue,60)
     assert rows[1].text=="2⃞ Source"
-    assert rows[3].text=="Review" && rows[3].spans[0].attrs==";1"
+    assert rows[3].text=="Review" && rows[3].spans[0].attrs==terminal.ATTR_BOLD.bits
     assert timestamp("2026-12-01T00:15:00.000+0100")=="2026-11-30 23:15Z"
 }
 

@@ -1,6 +1,6 @@
 namespace bloody_jira
 
-priv fn overlay(a:App,mut f:str) {
+priv fn overlay(a:App,mut f:terminal.Grid) {
     let name=a.modal
     let key=a.edit_key
     let h=a.height-3

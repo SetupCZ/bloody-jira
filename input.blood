@@ -83,6 +83,7 @@ priv fn edit(mut a: App, name: str) needs { Host, std.sys.Fs } {
         let file="${a.path}.${a.now}.md"
         let initial=if name=="Summary" { i.title.clone() } else { i.body.clone() }
         if Host.save(file,initial)!=1 { a.message="Could not prepare editor";return }
+        a.repaint=true
         if Host.action(2,file)==1 {
             let text=(std.sys.Fs.read_text(file) ?? initial.clone()).trim()
             if text!=initial.trim() { edit_value(mut a,name,text,"") }
@@ -137,17 +138,39 @@ priv fn choose(mut a: App, option: Choice) needs { Host } {
         _ => edit_value(mut a,name,option.label,option.value),
     }
 }
-priv fn keystrokes(data:str) -> Vec<str> {
+// Keep the command and Lua binding vocabulary independent of the wire protocol.
+priv fn binding(code:u32,mods:u8) -> str {
+    if code==terminal.KEY_LEFT { return "\x1b[D" }
+    if code==terminal.KEY_RIGHT { return "\x1b[C" }
+    if code==terminal.KEY_UP { return "\x1b[A" }
+    if code==terminal.KEY_DOWN { return "\x1b[B" }
+    if code==terminal.KEY_HOME { return "\x1b[H" }
+    if code==terminal.KEY_END { return "\x1b[F" }
+    if code==terminal.KEY_DELETE { return "\x1b[3~" }
+    if code==terminal.KEY_PAGE_UP { return "\x1b[5~" }
+    if code==terminal.KEY_PAGE_DOWN { return "\x1b[6~" }
+    if code==terminal.KEY_F1+4 { return "\x1b[15~" }
+    if code==terminal.KEY_TAB && (mods & terminal.MOD_SHIFT)!=0 { return "\x1b[Z" }
+    if (mods & terminal.MOD_SUPER)!=0 { return if code==107 { "\x0b" } else { "" } }
+    if (mods & terminal.MOD_CTRL)!=0 && code>=97 && code<=122 { return std.text.from_scalar(std.text.Char(code-96)) }
+    if code>=terminal.KEY_INSERT && code<=terminal.KEY_KP_BEGIN { return "" }
+    std.text.from_scalar(std.text.Char(code))
+}
+priv fn keystrokes(mut rt:tui.Runtime<u32>,data:[u8],now_ns:u64) -> Vec<str> {
+    let events:Vec<terminal.Event> = []
+    rt.step_bytes(data,now_ns,mut events)
     let keys:Vec<str> = []
-    let seq=""
-    for c in data.chars() {
-        if seq=="\x1b" && c!='[' && c!='O' { keys.push(seq);seq="" }
-        if c==27 || seq!="" {
-            std.text.push_char(mut seq,c)
-            if seq.len()>2 && c>=64 && c<=126 { keys.push(seq);seq="" }
-        } else { keys.push(std.text.from_scalar(c)) }
+    for event in events {
+        if event is .Key { code,mods,kind,.. } && kind!=terminal.KEY_RELEASE {
+            let key=binding(code,mods)
+            if (mods & terminal.MOD_ALT)!=0 { keys.push("\x1b") }
+            if key!="" { keys.push(key) }
+        } else if event is .Paste { span } {
+            let start=span.off.to_u64()
+            let text=std.text.from_utf8_slice(rt.rx.view_of()[start..start+span.len.to_u64()]) ?? ""
+            if text!="" { keys.push(clean(text)) }
+        }
     }
-    if seq!="" { keys.push(seq) }
     keys
 }
 priv fn changed(s: str, key: str,mut caret:u64) -> str {

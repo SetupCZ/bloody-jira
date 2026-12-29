@@ -144,12 +144,13 @@ Navigation is saved under `$XDG_STATE_HOME/lazyjira` (default `~/.local/state/la
 
 ## Development
 
-On Apple silicon with macOS 15+, install [Blood](https://github.com/anomalyco/blood#get-started) (tested with 0.0.20) and Xcode Command Line Tools (`xcode-select --install`). Build from a checkout:
+On Apple silicon with macOS 15+, install [Blood](https://github.com/anomalyco/blood#get-started) (tested with 0.0.25) and Xcode Command Line Tools (`xcode-select --install`). Build from a checkout:
 
 ```sh
 git clone https://github.com/SetupCZ/bloody-jira.git
 cd bloody-jira
 mkdir -p dist
+blood pkg fetch
 blood build --release -o dist/bloody-jira
 ./dist/bloody-jira --version
 ```
@@ -158,11 +159,11 @@ Run `blood test`, `blood check` and `blood lint` sequentially from the repositor
 
 With Lua and Bun installed, `bun bench/plugins.js` exercises plugin discovery, keyboard input, commands and lifecycle events in an isolated terminal.
 
-- `main.blood` owns startup, the terminal event loop and session persistence. `host.c` handles terminal I/O, libcurl, Unix sockets and macOS actions.
+- `main.blood` drives [Blood's TUI runtime](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/tui) and session persistence. `host.c` manages raw mode, polls keyboard input alongside libcurl, and handles Unix sockets and macOS actions.
 - `plugins.blood` loads and dispatches [Lua plugins](plugins.md). `host.c` runs each module in a separate process and enforces callback deadlines.
-- `input.blood`, `navigation.blood` and `moves.blood` handle keyboard actions, history and batch changes.
+- `input.blood` maps the runtime's decoded key events to shortcuts. `navigation.blood` and `moves.blood` handle history and batch changes.
 - `jira.blood` loads the current issue before board data on resume. It prefetches focused issues after 350 ms of inactivity and reuses their main fields for 30 seconds. `demo.blood` contains the offline fixture and help text.
-- `view.blood`, `grid.blood`, `detail.blood`, `description.blood`, `dialogs.blood` and `screen.blood` turn state into a terminal frame.
+- `screen.blood` paints a retained canvas using `terminal.Grid`. The runtime encodes only changed cells. `view.blood`, `grid.blood`, `detail.blood`, `description.blood` and `dialogs.blood` lay out the views in terminal cells.
 
 The optional PTY benchmark uses Bun and a headless terminal to measure time to visible content and peak memory. From the repository root:
 

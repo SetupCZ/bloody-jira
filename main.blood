@@ -10,7 +10,7 @@ extern service Host {
     fn size() -> u64 = "lj_size"
     fn now() -> u64 = "lj_time"
     fn wall_ns() -> i64 = "lj_wall_ns"
-    fn next() -> u64 = "lj_next"
+    fn next(wait_ms:u64) -> u64 = "lj_next"
     fn length() -> u64 = "lj_length"
     fn copy(mut dst: [u8]) = "lj_copy"
     fn status() -> u64 = "lj_status"
@@ -67,6 +67,7 @@ struct App {
     path: str = "", stars_path: str = "", stars: Vec<str> = [], session: Session = Session {}
     issues: Vec<Issue> = [], columns: Vec<Group> = [], sprints: Vec<Group> = []
     width: u64 = 140, height: u64 = 44, message: str = "", dirty: bool = true
+    repaint: bool = false
     jobs: Vec<Job> = [], seq: u64 = 4, generation: u64 = 0, board_ready: bool = false, backlog_ready: bool = false
     selected: Vec<str> = [], blocked: bool = false, modal: str = "", input: str = "", choices: Vec<Choice> = [], pick: u64 = 0
     query: str = "", origin: Page = Page {}, form: Vec<str> = [], field: u64 = 0, assign: bool = false, me: str = ""
@@ -125,15 +126,19 @@ priv fn size(mut a: App) needs { Host } {
     a.height=std.num.clamp(n%65536,16,500)
     a.dirty=true
 }
-priv fn read_event() -> str needs { Host } {
+priv fn read_bytes() -> Vec<u8> needs { Host } {
     let bytes: Vec<u8> = []
     bytes.resize_u8(Host.length(),0)
     Host.copy(mut bytes.items.slice_mut(0,Host.length()))
-    std.text.from_utf8(bytes) ?? ""
+    bytes
+}
+priv fn read_event() -> str needs { Host } {
+    std.text.from_utf8(read_bytes()) ?? ""
 }
 priv fn event_loop(mut a: App) needs { Host,std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
     if Host.open()==0 { std.sys.Stdio.write_out("bloody-jira requires a terminal\n")?;return }
     size(mut a)
+    let rt=display(a)
     fetch_view(mut a)
     let _=plugin_event(mut a,"start","")
     let view_pending=false
@@ -145,17 +150,23 @@ priv fn event_loop(mut a: App) needs { Host,std.sys.Stdio,std.sys.Fs } fails { s
         }
         if a.dirty {
             view_pending=a.plugins.observes_view
-            let frame=render(a)
-            std.sys.Stdio.write_out("\x1b[?2026h$frame\x1b[?2026l")?
+            if a.repaint { terminal.redraw(mut rt.grid,mut rt.enc);a.repaint=false }
+            paint(a,mut rt)
+            if rt.commit()>0 { std.sys.Stdio.write_out(rt.out.view_of())? }
             a.dirty=false
         }
-        let event=Host.next()
+        let now=Host.now()
+        let due=rt.keys.wait_deadline((now+125)*1000000)
+        let event=Host.next(sub((due+999999)/1000000,now))
         a.now=Host.now()
         if a.message!="" && a.message_until==0 { a.message_until=a.now+4500 }
         if a.message_until!=0 && a.now>=a.message_until { a.message="";a.message_until=0;a.dirty=true }
         if event==3 { break }
-        if event==2 { size(mut a); continue }
-        if event==0 {
+        if event==2 { size(mut a);rt.resize(a.width.to_u16(),a.height.to_u16());continue }
+        if event>=4 { complete(mut a,event,read_event());continue }
+        let data:Vec<u8> = if event==1 { read_bytes() } else { [] }
+        let keys=keystrokes(mut rt,data.view_of(),a.now*1000000)
+        if keys.len()==0 {
             idle(mut a)
             if view_pending && a.now>=a.last_input+100 {
                 view_pending=false
@@ -167,12 +178,10 @@ priv fn event_loop(mut a: App) needs { Host,std.sys.Stdio,std.sys.Fs } fails { s
             }
             continue
         }
-        let data=read_event()
-        if event>=4 { complete(mut a,event,data);continue }
         a.last_input=a.now
         a.mr_scan=0
         a.dirty=true
-        let quit=for key in keystrokes(data) {
+        let quit=for key in keys {
             if key=="\x03" || (key=="q" && a.modal=="") { break true }
             if a.modal=="" && a.plugins.hooks.len()>0 && plugin_event(mut a,"keys",key) { continue }
             handle(mut a,key)

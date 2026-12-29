@@ -2,9 +2,9 @@
 set -euo pipefail
 
 repo=SetupCZ/bloody-jira
-version=0.3.1
+version=0.4.0
 asset=bloody-jira-darwin-arm64
-sha256=76cdb327285e2614cbc00c79a160aba584fe7cae8e4443b0519f7d26770860a0
+sha256=91af87520bd6e1fca71107e13499ec1f08b2f722f1cd0cfdd7c4c118c0894185
 bin=${BLOODY_JIRA_INSTALL_DIR:-"$HOME/.local/bin"}
 target="$bin/bloody-jira"
 

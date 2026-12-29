@@ -27,6 +27,7 @@ uint64_t lj_open(void) {
     atexit(restore);
     signal(SIGWINCH,signal_event); signal(SIGTERM,signal_event); signal(SIGINT,signal_event); signal(SIGHUP,signal_event);signal(SIGPIPE,SIG_IGN);
     fputs("\033[?1049h\033[?25l",stdout);
+    fflush(stdout);
     return 1;
 }
 uint64_t lj_size(void) {
@@ -95,7 +96,7 @@ void lj_copy(char *out,size_t cap) {
     } else if(nkeys<=cap) memcpy(out,keys,nkeys);
 }
 // 0 timer, 1 keyboard, 2 resize, 3 EOF, 4+ completed request id.
-uint64_t lj_next(void) {
+uint64_t lj_next(uint64_t wait_ms) {
     if(stopped) return 3;
     if(resized){resized=0;return 2;}
     int ready=0,running=0;
@@ -113,9 +114,9 @@ uint64_t lj_next(void) {
     }
     if(running) {
         struct curl_waitfd input={0,CURL_WAIT_POLLIN,0};
-        curl_multi_poll(multi,&input,1,80,NULL);ready=input.revents;
+        curl_multi_poll(multi,&input,1,wait_ms<80?(int)wait_ms:80,NULL);ready=input.revents;
     } else {
-        struct pollfd input={0,POLLIN,0}; ready=poll(&input,1,125)>0;
+        struct pollfd input={0,POLLIN,0}; ready=poll(&input,1,(int)wait_ms)>0;
     }
     if(!ready) return 0;
     ssize_t n=read(0,keys,sizeof keys);
@@ -152,7 +153,7 @@ uint64_t lj_action(uint64_t action, SLICE(value)) {
     if(action==1){close(pipes[0]);if(pid>0) write(pipes[1],v,value_n);close(pipes[1]);}
     int rc=1;
     if(pid>0) while(waitpid(pid,&rc,0)<0 && errno==EINTR) {}
-    if(action==2) {struct termios raw=original;cfmakeraw(&raw);tcsetattr(0,TCSANOW,&raw);fputs("\033[?1049h\033[?25l",stdout);}
+    if(action==2) {struct termios raw=original;cfmakeraw(&raw);tcsetattr(0,TCSANOW,&raw);fputs("\033[?1049h\033[?25l",stdout);fflush(stdout);}
     free(v);return rc==0;
 }
 void lj_remove(SLICE(path)) { char *p=strndup(path,path_n);unlink(p);free(p); }

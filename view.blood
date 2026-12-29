@@ -136,28 +136,19 @@ priv fn clean(s: str) -> str {
 }
 priv fn fit(s: str, w: u64) -> str {
     if w == 0 { return "" }
-    let text = clean(s)
-    let n = std.text.char_count(text)
-    if n <= w { return "${text}${std.text.repeat(" ",w-n)}" }
-    let out = ""
-    let nout: u64=0
-    for c in text.chars() { if nout + 1 == w { break }; std.text.push_char(mut out,c); nout+=1 }
-    "$out…"
+    let text = ui.tokens.fit(clean(s),w,.Right)
+    "${text}${std.text.repeat(" ",sub(w,len(text)))}"
 }
 priv fn wrap(s: str, w: u64) -> Vec<str> {
     let result: Vec<str> = []
     for line in s.split("\n") {
-        let part = ""
-        for word in line.split(" ") {
-            if word=="" { continue }
-            if std.text.char_count(part) + 1 + std.text.char_count(word) > w && part != "" { result.push(part); part = "" }
-            if part != "" { part.push(" ") }
-            for c in word.chars() {
-                if std.text.char_count(part) >= w { result.push(part); part = "" }
-                std.text.push_char(mut part,c)
-            }
+        if line=="" { result.push("");continue }
+        let start:u64=0
+        while start<line.len() {
+            let br=ui.tokens.wrap_break(line,start,line.len(),w)
+            result.push(line[start..br.end].clone())
+            start=br.next
         }
-        result.push(part)
     }
     result
 }

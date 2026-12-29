@@ -99,7 +99,7 @@ priv fn page_delta(a:App,up:bool) -> u64 {
     }
     delta
 }
-priv fn cards(a:App,mut f:str) {
+priv fn cards(a:App,mut f:terminal.Grid) {
     let p=a.session.current
     let backlog=p.tab==2
     let n=if backlog { 1 } else { a.columns.len() }
@@ -158,7 +158,7 @@ priv fn cards(a:App,mut f:str) {
         if s.end<l.items.len() && y<a.height-2 { put(mut f,y,x+2,clip("↓ ${l.items.len()-s.end} more",inner),DIM,bg,false) }
     }
 }
-priv fn favorites(a:App,mut f:str) {
+priv fn favorites(a:App,mut f:terminal.Grid) {
     let p=a.session.current
     let rows=grid(a,p)
     let at=bound(p.row,rows.len())
